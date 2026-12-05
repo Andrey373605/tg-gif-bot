@@ -68,8 +68,14 @@ def list_screen(store, target, page):
     lines.extend(describe(row, preview=True) for row in rows)
     if not rows:
         lines.append("Здесь пока нет приколов.")
-    choices = [button(f"#{row['id']}", f"show:{row['id']}") for row in rows]
-    keyboard = [choices[start:start + 5] for start in range(0, len(choices), 5)]
+    keyboard = []
+    for row in rows:
+        joke_id = row["id"]
+        keyboard.append([
+            button(f"#{joke_id}", f"show:{joke_id}"),
+            button("Изменить", f"edit:{joke_id}"),
+            button("Удалить", f"confirm:{joke_id}"),
+        ])
     pages = []
     if page > 1:
         pages.append(button("‹ Назад", f"list:{page - 1}"))
@@ -133,6 +139,8 @@ async def prompt_for(message, state, action, joke_id=0, target="", *, target_lab
     if action in ("body", "alias_text"):
         label = target_label or str(target) or "общий прикол"
         text = f"Для кого: {label[:80]}.\n{text}"
+    elif action == "edit":
+        text = f"Прикол #{joke_id}\n\n{text}"
     # Only the admin who opened this prompt can submit its reply.
     force_reply = ForceReply() if message.chat.type == ChatType.PRIVATE else None
     prompt = await message.reply_text(text, reply_markup=force_reply)
@@ -195,12 +203,19 @@ async def handle_callback(update, context):
                                          target_label=person_label(person))
             elif action == "manual" and args in ("target", "alias"):
                 await prompt_for(query.message, state, args)
-            elif action in ("body", "edit"):
-                await prompt_for(query.message, state, action, int(args) if args else 0)
-            elif action == "confirm":
-                await render(query, (f"Удалить прикол #{args}?", InlineKeyboardMarkup([
-                    [button("Удалить", f"delete:{args}"), button("Отмена", f"show:{args}")],
-                ])))
+            elif action == "body":
+                await prompt_for(query.message, state, action)
+            elif action in ("edit", "confirm"):
+                joke_id = int(args)
+                row = await asyncio.to_thread(store.get, joke_id)
+                if row is None:
+                    await query.message.reply_text(f"Прикол #{joke_id} не найден.")
+                elif action == "edit":
+                    await prompt_for(query.message, state, action, joke_id)
+                else:
+                    await render(query, (f"Удалить этот прикол?\n\n{describe(row, preview=True)}", InlineKeyboardMarkup([
+                        [button("Подтвердить удаление", f"delete:{joke_id}"), button("Отмена", "back")],
+                    ])))
             elif action in ("show", "priority", "delete"):
                 number, _, value = args.partition(":")
                 joke_id = int(number)
@@ -254,7 +269,10 @@ async def handle_text(update, context):
             elif action == "edit":
                 changed = await asyncio.to_thread(store.edit, joke_id, text)
                 result = f"Прикол #{joke_id} обновлён." if changed else f"Прикол #{joke_id} не найден."
-                markup = action_result(joke_id if changed else 0)
+                buttons = [button("К списку", "back")]
+                if changed:
+                    buttons.insert(0, button(f"Открыть #{joke_id}", f"show:{joke_id}"))
+                markup = InlineKeyboardMarkup([buttons])
             else:
                 await asyncio.to_thread(store.add_alias, target, text)
                 result, markup = "Кличка добавлена.", action_result()
