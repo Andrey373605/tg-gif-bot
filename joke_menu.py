@@ -11,6 +11,7 @@ from telegram.error import BadRequest
 from telegram.ext import ApplicationHandlerStop
 
 from joke_admin import COMMON, can_manage, describe, log
+from jokes import USERNAME
 
 LABEL = "Управление приколами"
 CALLBACK = re.compile(r"^jokes:")
@@ -19,9 +20,9 @@ RETRY = "Не удалось выполнить действие. Попробу
 
 @dataclass
 class MenuState:
-    target: str = ""
+    target: str | int = ""
     page: int = 1
-    pending: tuple[int, str, int, str] | None = None
+    pending: tuple[int, str, int, str | int] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -60,9 +61,10 @@ async def open_menu(update, context):
 
 
 def list_screen(store, target, page):
-    common = target.casefold() in COMMON
+    common = isinstance(target, str) and target.casefold() in COMMON
     rows, has_more = store.list(None if common else target or None, common=common, page=page)
-    lines = [f"Приколы · {target or 'все'} · страница {page}"]
+    label = person_label(store.get_person(target)) if isinstance(target, int) else target
+    lines = [f"Приколы · {label or 'все'} · страница {page}"]
     lines.extend(describe(row, preview=True) for row in rows)
     if not rows:
         lines.append("Здесь пока нет приколов.")
@@ -80,6 +82,31 @@ def list_screen(store, target, page):
     return "\n\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
+def person_label(person):
+    name = person["name"]
+    username = person["username"]
+    if username and name.casefold() != f"@{username}".casefold():
+        return f"{name} (@{username})"
+    return name
+
+
+def people_screen(store, action, page):
+    people, has_more = store.list_people(page=page)
+    keyboard = [[button(person_label(person)[:64], f"person:{action}:{person['id']}")] for person in people]
+    pages = []
+    if page > 1:
+        pages.append(button("‹ Назад", f"people:{action}:{page - 1}"))
+    if has_more:
+        pages.append(button("Дальше ›", f"people:{action}:{page + 1}"))
+    if pages:
+        keyboard.append(pages)
+    if action != "filter":
+        keyboard.append([button("Добавить человека по @нику", f"manual:{action}")])
+    keyboard.append([button("Назад", {"target": "add", "filter": "back", "alias": "home"}[action])])
+    title = "Выбери человека" if people else "Здесь пока нет людей."
+    return title, InlineKeyboardMarkup(keyboard)
+
+
 def joke_screen(store, joke_id):
     row = store.get(joke_id)
     if row is None:
@@ -93,19 +120,19 @@ def joke_screen(store, joke_id):
 
 
 PROMPTS = {
-    "filter": "Ответь на это сообщение именем из базы или @ником.",
     "body": "Ответь на это сообщение текстом прикола.",
-    "target": "Ответь на это сообщение именем из базы или @ником.",
+    "target": "Ответь на это сообщение @ником нового человека.",
     "edit": "Ответь на это сообщение новым текстом прикола.",
-    "alias": "Ответь на это сообщение именем из базы или @ником.",
+    "alias": "Ответь на это сообщение @ником нового человека.",
     "alias_text": "Ответь на это сообщение новой кличкой.",
 }
 
 
-async def prompt_for(message, state, action, joke_id=0, target=""):
+async def prompt_for(message, state, action, joke_id=0, target="", *, target_label=""):
     text = PROMPTS[action]
     if action in ("body", "alias_text"):
-        text = f"Для кого: {target[:80] or 'общий прикол'}.\n{text}"
+        label = target_label or str(target) or "общий прикол"
+        text = f"Для кого: {label[:80]}.\n{text}"
     # Only the admin who opened this prompt can submit its reply.
     force_reply = ForceReply() if message.chat.type == ChatType.PRIVATE else None
     prompt = await message.reply_text(text, reply_markup=force_reply)
@@ -149,7 +176,26 @@ async def handle_callback(update, context):
                     [button("Общий", "body"), button("Про человека", "target")],
                     [button("В меню", "home")],
                 ])))
-            elif action in ("body", "target", "filter", "alias", "edit"):
+            elif action in ("target", "filter", "alias", "people"):
+                mode, _, number = args.partition(":") if action == "people" else (action, "", "1")
+                if mode in ("target", "filter", "alias"):
+                    await render(query, await asyncio.to_thread(people_screen, store, mode, int(number)))
+            elif action == "person":
+                mode, _, number = args.partition(":")
+                if mode in ("target", "filter", "alias"):
+                    person_id = int(number)
+                    if mode == "filter":
+                        screen = await asyncio.to_thread(list_screen, store, person_id, 1)
+                        state.target, state.page = person_id, 1
+                        await render(query, screen)
+                    else:
+                        person = await asyncio.to_thread(store.get_person, person_id)
+                        next_action = "body" if mode == "target" else "alias_text"
+                        await prompt_for(query.message, state, next_action, target=person_id,
+                                         target_label=person_label(person))
+            elif action == "manual" and args in ("target", "alias"):
+                await prompt_for(query.message, state, args)
+            elif action in ("body", "edit"):
                 await prompt_for(query.message, state, action, int(args) if args else 0)
             elif action == "confirm":
                 await render(query, (f"Удалить прикол #{args}?", InlineKeyboardMarkup([
@@ -197,15 +243,12 @@ async def handle_text(update, context):
         store = context.bot_data["jokes"]
         try:
             if action in ("target", "alias"):
-                if not text:
-                    raise ValueError("Укажи имя из базы или @ник.")
+                if not text.startswith("@") or not USERNAME.fullmatch(text[1:]):
+                    raise ValueError("Укажи @ник нового человека.")
                 next_action = "body" if action == "target" else "alias_text"
                 await prompt_for(message, state, next_action, target=text)
                 raise ApplicationHandlerStop
-            if action == "filter":
-                result, markup = await asyncio.to_thread(list_screen, store, text, 1)
-                state.target, state.page = text, 1
-            elif action == "body":
+            if action == "body":
                 joke_id = await asyncio.to_thread(store.add, target or None, text)
                 result, markup = f"Добавлен прикол #{joke_id}.", action_result(joke_id)
             elif action == "edit":

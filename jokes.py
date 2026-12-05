@@ -232,6 +232,11 @@ class JokeStore:
         return [f"- [{row['priority']}/5] {row['body']}" for row in rows]
 
     def admin_person(self, db, target, *, create=False):
+        if isinstance(target, int):
+            person = named_row(db.execute("SELECT * FROM people WHERE id = ?", (target,)))
+            if person is None:
+                raise ValueError("Такого человека пока нет в базе.")
+            return person
         if isinstance(target, str):
             username = username_key(target)
             if target.startswith("@") and USERNAME.fullmatch(username):
@@ -266,6 +271,18 @@ class JokeStore:
                     (target.name if person["name"].startswith("@") else person["name"], username, target.telegram_id, person_id),
                 )
         return named_row(db.execute("SELECT * FROM people WHERE id = ?", (person_id,)))
+
+    def get_person(self, person_id):
+        with self.connection() as db:
+            return self.admin_person(db, person_id)
+
+    def list_people(self, *, page=1):
+        with self.connection() as db:
+            rows = named_rows(db.execute(
+                "SELECT id, name, username FROM people ORDER BY name COLLATE NOCASE, id LIMIT ? OFFSET ?",
+                (PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+            ))
+        return rows[:PAGE_SIZE], len(rows) > PAGE_SIZE
 
     def add(self, target, body):
         body = self.validate_body(body)
