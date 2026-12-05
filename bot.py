@@ -30,10 +30,11 @@ from pathlib import Path
 
 from telegram import BotCommand, Chat, MessageEntity, Update
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import goydik
 import joke_admin
+import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
 from jokes import Identity, store_from_env, username_key
 from links import LinkError, download
@@ -76,7 +77,10 @@ INC_USAGE = (
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP.format(username=context.bot.username))
+    keyboard = None
+    if update.effective_chat.type == Chat.PRIVATE and await joke_admin.can_manage(update, context):
+        keyboard = joke_menu.entry_keyboard()
+    await update.message.reply_text(HELP.format(username=context.bot.username), reply_markup=keyboard)
 
 
 async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -629,10 +633,13 @@ def build_app(token):
     # Group -1 runs before the handlers below and doesn't stop them
     app.add_handler(MessageHandler(groups, record_group_message), group=-1)
 
+    app.add_handler(MessageHandler((private | groups) & filters.TEXT, joke_menu.handle_text), group=-2)
+    app.add_handler(CallbackQueryHandler(joke_menu.handle_callback, pattern=joke_menu.CALLBACK))
     app.add_handler(CommandHandler(["start", "help"], start, filters=new_msg))
     app.add_handler(CommandHandler("gif", gif_command, filters=new_msg))
     app.add_handler(CommandHandler(["goydik", "g"], goydik_command, filters=new_msg))
     app.add_handler(CommandHandler("inc", report_incident, filters=new_msg))
+    app.add_handler(CommandHandler("jokes", joke_menu.open_menu, filters=private | groups))
     app.add_handler(CommandHandler(joke_admin.COMMANDS, joke_admin.handle, filters=new_msg))
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.Regex(joke_admin.COMMAND),
                                    joke_admin.handle))

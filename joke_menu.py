@@ -1,0 +1,233 @@
+"""Button-based Telegram administration for the joke database."""
+
+import asyncio
+import re
+import sqlite3
+from dataclasses import dataclass, field
+
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup
+from telegram.constants import ChatType
+from telegram.error import BadRequest
+from telegram.ext import ApplicationHandlerStop
+
+from joke_admin import COMMON, can_manage, describe, log
+
+LABEL = "Управление приколами"
+CALLBACK = re.compile(r"^jokes:")
+RETRY = "Не удалось выполнить действие. Попробуй чуть позже."
+
+
+@dataclass
+class MenuState:
+    target: str = ""
+    page: int = 1
+    pending: tuple[int, str, int, str] | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def state_for(update, context):
+    states = context.user_data.setdefault("joke_menus", {})
+    chat_id = update.effective_chat.id
+    if chat_id not in states:
+        states[chat_id] = MenuState()
+    return states[chat_id]
+
+
+def entry_keyboard():
+    return ReplyKeyboardMarkup([[LABEL]], resize_keyboard=True, is_persistent=True)
+
+
+def button(label, action):
+    return InlineKeyboardButton(label, callback_data=f"jokes:{action}")
+
+
+def home():
+    return LABEL, InlineKeyboardMarkup([
+        [button("Список", "all"), button("Добавить", "add")],
+        [button("Добавить кличку", "alias")],
+    ])
+
+
+async def open_menu(update, context):
+    if update.effective_chat.type != ChatType.CHANNEL and await can_manage(update, context):
+        state = state_for(update, context)
+        async with state.lock:
+            state.pending = None
+            text, markup = home()
+            await update.effective_message.reply_text(text, reply_markup=markup)
+        return True
+    return False
+
+
+def list_screen(store, target, page):
+    common = target.casefold() in COMMON
+    rows, has_more = store.list(None if common else target or None, common=common, page=page)
+    lines = [f"Приколы · {target or 'все'} · страница {page}"]
+    lines.extend(describe(row, preview=True) for row in rows)
+    if not rows:
+        lines.append("Здесь пока нет приколов.")
+    choices = [button(f"#{row['id']}", f"show:{row['id']}") for row in rows]
+    keyboard = [choices[start:start + 5] for start in range(0, len(choices), 5)]
+    pages = []
+    if page > 1:
+        pages.append(button("‹ Назад", f"list:{page - 1}"))
+    if has_more:
+        pages.append(button("Дальше ›", f"list:{page + 1}"))
+    if pages:
+        keyboard.append(pages)
+    keyboard.extend([[button("Все", "all"), button("Общие", "common"), button("По человеку", "filter")],
+                     [button("В меню", "home")]])
+    return "\n\n".join(lines), InlineKeyboardMarkup(keyboard)
+
+
+def joke_screen(store, joke_id):
+    row = store.get(joke_id)
+    if row is None:
+        return f"Прикол #{joke_id} не найден.", InlineKeyboardMarkup([[button("К списку", "back")]])
+    return describe(row), InlineKeyboardMarkup([
+        [button("Изменить", f"edit:{joke_id}"), button("Удалить", f"confirm:{joke_id}")],
+        [button(f"{value} ★" if value == row["priority"] else str(value),
+                f"priority:{joke_id}:{value}") for value in range(1, 6)],
+        [button("К списку", "back"), button("В меню", "home")],
+    ])
+
+
+PROMPTS = {
+    "filter": "Ответь на это сообщение именем из базы или @ником.",
+    "body": "Ответь на это сообщение текстом прикола.",
+    "target": "Ответь на это сообщение именем из базы или @ником.",
+    "edit": "Ответь на это сообщение новым текстом прикола.",
+    "alias": "Ответь на это сообщение именем из базы или @ником.",
+    "alias_text": "Ответь на это сообщение новой кличкой.",
+}
+
+
+async def prompt_for(message, state, action, joke_id=0, target=""):
+    text = PROMPTS[action]
+    if action in ("body", "alias_text"):
+        text = f"Для кого: {target[:80] or 'общий прикол'}.\n{text}"
+    # Only the admin who opened this prompt can submit its reply.
+    force_reply = ForceReply() if message.chat.type == ChatType.PRIVATE else None
+    prompt = await message.reply_text(text, reply_markup=force_reply)
+    state.pending = (prompt.message_id, action, joke_id, target)
+
+
+async def render(query, screen):
+    text, markup = screen
+    if (text, markup) != (query.message.text, query.message.reply_markup):
+        try:
+            await query.edit_message_text(text, reply_markup=markup)
+        except BadRequest as error:
+            if not str(error).casefold().startswith("message is not modified"):
+                raise
+
+
+async def handle_callback(update, context):
+    query = update.callback_query
+    if not isinstance(query.message, Message) or not await can_manage(update, context):
+        await query.answer("Управление доступно только администратору.", show_alert=True)
+        return
+    await query.answer()
+    action, _, args = query.data.removeprefix("jokes:").partition(":")
+    state = state_for(update, context)
+    store = context.bot_data["jokes"]
+    async with state.lock:
+        state.pending = None
+        try:
+            if action == "home":
+                await render(query, home())
+            elif action in ("all", "common", "list", "back"):
+                if action in ("all", "common"):
+                    state.target = "общий" if action == "common" else ""
+                    state.page = 1
+                page = int(args) if action == "list" else state.page
+                screen = await asyncio.to_thread(list_screen, store, state.target, page)
+                state.page = page
+                await render(query, screen)
+            elif action == "add":
+                await render(query, ("Для кого прикол?", InlineKeyboardMarkup([
+                    [button("Общий", "body"), button("Про человека", "target")],
+                    [button("В меню", "home")],
+                ])))
+            elif action in ("body", "target", "filter", "alias", "edit"):
+                await prompt_for(query.message, state, action, int(args) if args else 0)
+            elif action == "confirm":
+                await render(query, (f"Удалить прикол #{args}?", InlineKeyboardMarkup([
+                    [button("Удалить", f"delete:{args}"), button("Отмена", f"show:{args}")],
+                ])))
+            elif action in ("show", "priority", "delete"):
+                number, _, value = args.partition(":")
+                joke_id = int(number)
+                if action == "priority":
+                    await asyncio.to_thread(store.set_priority, joke_id, int(value))
+                if action == "delete":
+                    deleted = await asyncio.to_thread(store.delete, joke_id)
+                    result = "удалён" if deleted else "не найден"
+                    await render(query, (f"Прикол #{joke_id} {result}.", InlineKeyboardMarkup([
+                        [button("К списку", "back"), button("В меню", "home")],
+                    ])))
+                else:
+                    await render(query, await asyncio.to_thread(joke_screen, store, joke_id))
+        except ValueError as error:
+            await query.message.reply_text(str(error))
+        except sqlite3.Error:
+            log.exception("Joke menu action failed")
+            await query.message.reply_text(RETRY)
+
+
+async def handle_text(update, context):
+    message = update.effective_message
+    if message.chat.type == ChatType.PRIVATE and message.text == LABEL:
+        if await open_menu(update, context):
+            raise ApplicationHandlerStop
+        return
+    reply = message.reply_to_message
+    if not reply or not context.user_data:
+        return
+    state = context.user_data.get("joke_menus", {}).get(message.chat.id)
+    if not state or not state.pending or state.pending[0] != reply.message_id:
+        return
+    async with state.lock:
+        if not state.pending or state.pending[0] != reply.message_id:
+            raise ApplicationHandlerStop
+        if not await can_manage(update, context):
+            raise ApplicationHandlerStop
+        _, action, joke_id, target = state.pending
+        text = message.text.strip()
+        store = context.bot_data["jokes"]
+        try:
+            if action in ("target", "alias"):
+                if not text:
+                    raise ValueError("Укажи имя из базы или @ник.")
+                next_action = "body" if action == "target" else "alias_text"
+                await prompt_for(message, state, next_action, target=text)
+                raise ApplicationHandlerStop
+            if action == "filter":
+                result, markup = await asyncio.to_thread(list_screen, store, text, 1)
+                state.target, state.page = text, 1
+            elif action == "body":
+                joke_id = await asyncio.to_thread(store.add, target or None, text)
+                result, markup = f"Добавлен прикол #{joke_id}.", action_result(joke_id)
+            elif action == "edit":
+                changed = await asyncio.to_thread(store.edit, joke_id, text)
+                result = f"Прикол #{joke_id} обновлён." if changed else f"Прикол #{joke_id} не найден."
+                markup = action_result(joke_id if changed else 0)
+            else:
+                await asyncio.to_thread(store.add_alias, target, text)
+                result, markup = "Кличка добавлена.", action_result()
+        except ValueError as error:
+            await message.reply_text(f"{error}\nОтветь ещё раз на исходный запрос бота.")
+        except sqlite3.Error:
+            log.exception("Joke menu input failed")
+            await message.reply_text(RETRY)
+        else:
+            state.pending = None
+            await message.reply_text(result, reply_markup=markup)
+    raise ApplicationHandlerStop
+
+
+def action_result(joke_id=0):
+    buttons = [button("В меню", "home")]
+    if joke_id:
+        buttons.insert(0, button(f"Открыть #{joke_id}", f"show:{joke_id}"))
+    return InlineKeyboardMarkup([buttons])
