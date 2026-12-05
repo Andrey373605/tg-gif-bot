@@ -181,7 +181,11 @@ class JokeStore:
                     matches.append((match.start(), -len(key), person["id"], person))
             if not exact:
                 for pattern in json.loads(person["seed_patterns"]):
-                    match = re.search(rf"(?<!\w)(?:{pattern.replace('ё', 'е')})\w*", normalized)
+                    try:
+                        match = re.search(rf"(?<!\w)(?:{pattern.replace('ё', 'е')})\w*", normalized)
+                    except re.error:
+                        # A database seeded by an older version can contain malformed patterns.
+                        continue
                     if match:
                         matches.append((match.start(), -len(match.group()), person["id"], person))
         if matches:
