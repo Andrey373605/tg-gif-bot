@@ -25,6 +25,14 @@ class Identity:
     telegram_id: int | None = None
 
 
+@dataclass(frozen=True)
+class JokeContext:
+    text: str
+    person: str | None
+    personal_count: int
+    common_count: int
+
+
 def username_key(username):
     return username.lstrip("@").lower() if username else None
 
@@ -206,22 +214,25 @@ class JokeStore:
         return identity, self.by_identity(db, identity) if identity else None
 
     def context(self, text, mentions=(), reply=None, sender=None):
+        return self.context_details(text, mentions, reply, sender).text
+
+    def context_details(self, text, mentions=(), reply=None, sender=None):
         with self.connection() as db:
             identity, person = self.resolve(db, text, mentions, reply, sender)
             sections = []
+            label = None
             if identity:
                 name = person["name"] if person else identity.name
                 handle = f"@{identity.username}" if identity.username else None
                 label = f"{name} ({handle})" if handle and username_key(name) != identity.username else name
                 sections.append(f"Человек, к которому относится сообщение: {label}")
-            if person:
-                personal = self.topics(db, person["id"], 12)
-                if personal:
-                    sections.append("Приколы про этого человека:\n" + "\n".join(personal))
+            personal = self.topics(db, person["id"], 12) if person else []
+            if personal:
+                sections.append("Приколы про этого человека:\n" + "\n".join(personal))
             common = self.topics(db, None, 8)
             if common:
                 sections.append("Общие приколы чата:\n" + "\n".join(common))
-        return "\n\n".join(sections)
+        return JokeContext("\n\n".join(sections), label, len(personal), len(common))
 
     @staticmethod
     def topics(db, person_id, limit):

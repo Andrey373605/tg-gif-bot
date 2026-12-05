@@ -390,7 +390,9 @@ async def talk(msg, text, context, author=None, note=None):
         want_gif = bool(GIF_REQUEST.search(msg.text or msg.caption or ""))
         joke_context = await load_joke_context(msg, context)
         reply = await goydik.ask(history, author, text, recent=recent, gifs=gifs, note=note,
-                                 want_gif=want_gif, joke_context=joke_context)
+                                 want_gif=want_gif, joke_context=joke_context.text)
+        log.info("Gemini joke context: person=%r personal=%d common=%d message_id=%s",
+                 joke_context.person, joke_context.personal_count, joke_context.common_count, msg.message_id)
         ok = True
     except goydik.GoydikError as e:
         reply = goydik.Reply(str(e))
@@ -490,7 +492,7 @@ async def load_joke_context(msg, context):
     reply = joke_admin.user_identity(reply_user) if reply_user and not reply_user.is_bot else None
     sender = joke_admin.user_identity(msg.from_user)
     text = strip_mention(msg.text or msg.caption, context.bot.username)
-    return await asyncio.to_thread(context.bot_data["jokes"].context, text, mentions, reply, sender)
+    return await asyncio.to_thread(context.bot_data["jokes"].context_details, text, mentions, reply, sender)
 
 
 async def goydik_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
