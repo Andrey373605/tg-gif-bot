@@ -1,15 +1,13 @@
 """Гойдик: the chat's friend who roasts everyone, on top of the Gemini API.
 
-The persona lives in prompt.txt, the dossier on chat members in people.txt. Гойдик only
-sees the dossier of the people a message is about, so he can't drag the others in.
-In groups he may also answer with one of the chat's own GIFs (see gifs.py).
+The persona lives in prompt.txt. The Telegram bot supplies relevant joke topics from SQLite.
+In groups Гойдик may also answer with one of the chat's own GIFs (see gifs.py).
 
 Env:
     GEMINI_API_KEY          key from Google AI Studio (without it Гойдик is asleep)
-    GEMINI_MODEL            model name, default gemini-3.8-flash
-    GEMINI_FALLBACK_MODEL   comma-separated models asked in turn when the main one is
-                            overloaded or out of quota. Default
-                            gemini-3.6-flash,gemini-3.5-flash-lite, empty turns them off
+    GEMINI_MODEL            optional first fallback after gemini-4-hydrogen
+    GEMINI_FALLBACK_MODEL   additional comma-separated fallbacks, by default
+                            gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite
 """
 import asyncio
 import copy
@@ -28,10 +26,8 @@ import httpx
 log = logging.getLogger("goydik")
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-DEFAULT_MODEL = "gemini-3.8-flash"
-# 3.6 Flash writes Russian nearly as well as 3.8 and has its own free quota;
-# Flash-Lite is the last resort
-DEFAULT_FALLBACK = "gemini-3.6-flash,gemini-3.5-flash-lite"
+PRIMARY_MODEL = "gemini-4-hydrogen"
+DEFAULT_FALLBACK = "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
 # Overloaded (503), internal error (500) or this model's free quota is over (429):
 # another model may still answer
 RETRY_STATUSES = {429, 500, 503}
@@ -41,7 +37,6 @@ MAX_INPUT = 2000
 MAX_REPLY = 4000  # Telegram limit is 4096
 
 PROMPT_FILE = Path(__file__).with_name("prompt.txt")
-PEOPLE_FILE = Path(__file__).with_name("people.txt")
 
 # How the bot packs messages and what it wants back. Lives here, not in prompt.txt,
 # so editing the persona can't break it
@@ -53,9 +48,9 @@ FORMAT_NOTE = """
   «[фото: ...]», «[гифка: ...]» — картинка или гифка с описанием того, что на ней: реагируй
   как на увиденное. Голые «[фото]», «[гифка]», «[видео]», «[стикер 😂]» — что скинули, без
   описания: отреагируй на сам факт, не выдумывай, что там, и не жалуйся, что не видишь.
-- «(тебя позвал Вася ...; отвечай на это сообщение его автору ...)» — Вася показал тебе
-  чужое сообщение: отвечай на само сообщение и его автору. Если Вася показывает, что про
-  тебя пишут, — огрызайся на того, кто писал. Подкалывать Васю вместо ответа — мимо.
+- «(тебя позвал Вася ...; прокомментируй сообщение ...)» — Вася показал тебе чужое
+  сообщение. Учитывай слова Васи и человека, указанного в контексте из базы.
+  Если Вася показывает, что про тебя пишут, отреагируй на само сообщение.
 - В конце может быть список твоих последних ответов: эти шутки, темы, факты и словечки
   уже отработаны, не повторяй их.
 
@@ -117,7 +112,7 @@ TIMEOUT = 45  # seconds per request
 HEDGE_AFTER = 12  # no answer by then: ask the next model too and take whichever answers first
 BUSY_FOR = 300  # an overloaded model goes to the back of the queue for this many seconds
 DAILY_QUOTA_PAUSE = 3600  # out of free requests for today: re-check the model hourly
-THINKING_LEVEL = "low"  # the lowest level gemini-3.8-flash allows
+THINKING_LEVEL = "low"  # keeps chat replies and media descriptions quick
 
 busy_until = {}  # model -> time.monotonic() when it's worth asking it first again
 
@@ -143,29 +138,11 @@ def enabled():
     return bool(os.environ.get("GEMINI_API_KEY"))
 
 
-def load_people(path):
-    """[(pattern, dossier)] from people.txt: each person starts with «## Имя: шаблоны»."""
-    people = []
-    for block in re.split(r"^## ", path.read_text(encoding="utf-8"), flags=re.M)[1:]:
-        head, _, body = block.partition("\n")
-        name, _, patterns = head.partition(":")
-        pattern = re.compile(r"(?<!\w)(?:" + "|".join(patterns.split()) + ")", re.I)
-        facts = "\n".join(line for line in body.splitlines() if line.strip() and not line.startswith("#"))
-        people.append((pattern, f"{name.strip()}\n{facts}"))
-    return people
-
-
 PROMPT = PROMPT_FILE.read_text(encoding="utf-8").strip()
-PEOPLE = load_people(PEOPLE_FILE)
 
 
-def dossier(text):
-    """Dossier of the people `text` is about: the author and whoever is named in it."""
-    found = [facts for pattern, facts in PEOPLE if pattern.search(text)]
-    return "\n\n".join(found) or "(ни о ком из досье тут речи нет)"
-
-
-async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif=False, transport=None, trace=None):
+async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif=False,
+              transport=None, trace=None, *, joke_context=""):
     """Гойдик's Reply to `author: text`, or None when he stays silent (a bait message).
     `history`: lines of a private chat; the exchange is added to it on success.
     `recent`: the last lines of a group chat ("Имя: текст"), passed along as context.
@@ -182,8 +159,13 @@ async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif
     if not want_gif and any(a.startswith(GIF_MARK) for a in used[-2:]):
         gifs = None  # a GIF every other answer gets old fast, unless someone asks for one
     gifs = gifs or []
-    people = dossier(f"{author}\n{text}")
-    system = f"{PROMPT}\n\nДОСЬЕ (только те, о ком речь)\n{people}\n{FORMAT_NOTE}"
+    system = f"{PROMPT}\n\n{FORMAT_NOTE}"
+    if joke_context:
+        system += (
+            "\n\nДОСЬЕ И ПРИКОЛЫ ИЗ БАЗЫ\nИспользуй прикол, если он подходит к сообщению и настрою. "
+            "Цифра от 1 до 5 задаёт приоритет среди подходящих приколов. "
+            "Персональные приколы относятся к указанному человеку.\n" + joke_context
+        )
     if gifs:
         system += "\nГИФКИ ЧАТА\n" + "\n".join(f"{n}. {g['about']}" for n, g in enumerate(gifs, 1))
     mood = random.choices([m for m, _ in MOODS], weights=[w for _, w in MOODS])[0]
@@ -192,7 +174,7 @@ async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif
         mood = ("тебя просят кинуть гифку: выбери из списка «ГИФКИ ЧАТА» самую подходящую "
                 "и поставь её номер в gif, text — короткая подпись или пусто" if gifs else
                 "тебя просят кинуть гифку, а гифок у тебя пока нет: скажи это по-своему — "
-                "ты кидаешь гифки, которые люди скидывают в этот чат")
+                "ты кидаешь гифки, которые люди показывают тебе")
     body = request_body(system, chat_text(message, lines, used, mood), ANSWER_SCHEMA, temperature=1.1)
     headers = {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}
 
@@ -246,9 +228,7 @@ async def describe(prompt, data, mime_type, hint, transport):
     body = request_body(prompt, content, DESCRIBE_SCHEMA, temperature=0.2)
     headers = {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}
     async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
-        # Only the cheapest model: a description doesn't need wit, it has the most free
-        # requests a day, and the better models' small quota is kept for answers
-        return await race(client, model_queue("cheap"), body, headers, parse_about)
+        return await race(client, model_queue(), body, headers, parse_about)
 
 
 def parse_about(data):
@@ -291,8 +271,6 @@ def request_body(system, content, schema, temperature):
             # JSON keeps the model's reasoning out of the chat: only the "text" field is sent
             "responseMimeType": "application/json",
             "responseSchema": schema,
-            # 3.x Flash models think at "medium" by default, which can take a minute on a long
-            # group context; a drunk friend doesn't need deep reasoning
             "thinkingConfig": {"thinkingLevel": THINKING_LEVEL},
         },
         # Friendly swearing sometimes trips the default harassment filter
@@ -314,7 +292,7 @@ def reply_text(data):
         if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
             raise GoydikError(BLOCKED)
         log.warning("empty answer, finishReason=%s", cand.get("finishReason"))
-        raise GoydikError(BROKEN)
+        raise TryNext(BROKEN)
     return text
 
 
@@ -343,13 +321,12 @@ def tidy(text):
     return text[:MAX_REPLY]
 
 
-def model_queue(order="main"):
-    """Models to ask, in turn: the main model, then fallbacks; for "cheap" work (describing
-    GIFs) only the last fallback. Models overloaded recently go last."""
-    main = os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+def model_queue():
+    """Try Hydrogen first, followed by fallbacks. Recently overloaded models go last."""
+    preferred_fallback = os.environ.get("GEMINI_MODEL", "")
     fallbacks = os.environ.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK).split(",")
-    fallbacks = [m.strip() for m in fallbacks if m.strip() and m.strip() != main]
-    models = (fallbacks or [main])[-1:] if order == "cheap" else [main] + fallbacks
+    models = dict.fromkeys(model.strip() for model in [PRIMARY_MODEL, preferred_fallback, *fallbacks])
+    models.pop("", None)
     now = time.monotonic()
     return sorted(models, key=lambda m: busy_until.get(m, 0) > now)  # stable: order kept otherwise
 
@@ -416,6 +393,8 @@ def error_info(r):
 async def attempt(client, model, body, headers, parse):
     """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""
     url = API_URL.format(model=model)
+    if model == PRIMARY_MODEL:
+        body["generationConfig"].pop("temperature", None)  # Hydrogen uses its own sampling settings
     started = time.monotonic()
     try:
         r = await client.post(url, json=body, headers=headers)

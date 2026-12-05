@@ -12,9 +12,10 @@ Env:
                     if empty, the bot runs in polling mode (for local runs)
     PORT            port for webhook mode (Render sets it)
     ADMIN_CHAT_ID   chat or channel id that receives /inc reports (send /id there to learn it)
+    JOKE_ADMIN_CHAT_ID  chat for joke commands, defaults to ADMIN_CHAT_ID
+    GOYDIK_DB_PATH   path to the SQLite joke database
+    TURSO_DATABASE_URL and TURSO_AUTH_TOKEN  enable the remote joke database
     GEMINI_API_KEY  enables Гойдик, see goydik.py
-    GIF_STORAGE_CHAT_ID  chat where Гойдик keeps the group GIFs he learned, by default
-                    ADMIN_CHAT_ID, see gifs.py
 """
 import asyncio
 import hashlib
@@ -32,7 +33,9 @@ from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 import goydik
+import joke_admin
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
+from jokes import Identity, store_from_env, username_key
 from links import LinkError, download
 from tg_gif import convert
 
@@ -273,14 +276,6 @@ async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         target = "Гойдик" if replied.from_user.username == context.bot.username else replied.from_user.full_name
         who = f"{who} → {target}"
     remember(context.chat_data, msg.message_id, who, line)
-    if msg.animation and goydik.enabled():
-        context.application.create_task(learn_gif(context.bot, context.chat_data, msg))
-
-
-async def learn_gif(bot, chat_data, msg):
-    """Remember a GIF sent to the group, with Gemini's description of what's on it: Гойдик
-    can send it back later, and the chat log shows «[гифка: ...]» instead of a bare «[гифка]»."""
-    await media_mark(bot, chat_data, msg)
 
 
 FILE_TIMEOUT = 30  # seconds for Telegram to hand over a file: the default 5 is often too little
@@ -295,8 +290,7 @@ async def gif_about(bot, chat_id, anim, caption=None):
     if (anim.file_size or 0) > MAX_GIF_TO_LEARN or not goydik.enabled():
         return None
     async with GIFS.describing:
-        # The same GIF may have been described while this one waited: one GIF is both
-        # learned in the background and answered to when it's sent to Гойдик
+        # Another request may have described this GIF while this one waited.
         gif = GIFS.find(chat_id, anim.file_unique_id)
         if gif:
             return gif["about"]
@@ -309,7 +303,6 @@ async def gif_about(bot, chat_id, anim, caption=None):
             log.warning("couldn't describe a GIF", exc_info=True)
             return None
         GIFS.add(chat_id, anim.file_id, anim.file_unique_id, about)
-    GIFS.schedule_save(bot)
     return about
 
 
@@ -391,7 +384,9 @@ async def talk(msg, text, context, author=None, note=None):
         gifs = fresh_gifs(msg.chat_id, text, recent) if in_group else None
         # "кинь гифку": the caller's own words, not the «[гифка: ...]» marks in `text`
         want_gif = bool(GIF_REQUEST.search(msg.text or msg.caption or ""))
-        reply = await goydik.ask(history, author, text, recent=recent, gifs=gifs, note=note, want_gif=want_gif)
+        joke_context = await load_joke_context(msg, context)
+        reply = await goydik.ask(history, author, text, recent=recent, gifs=gifs, note=note,
+                                 want_gif=want_gif, joke_context=joke_context)
         ok = True
     except goydik.GoydikError as e:
         reply = goydik.Reply(str(e))
@@ -459,7 +454,7 @@ def called_on(msg, text, username, mark=None):
     added = f" со словами «{text}»" if text else ""
     # Naming whom to answer matters: "answer this message" alone, he still went for the caller
     target = replied.from_user.first_name or replied.from_user.full_name
-    note = f"тебя позвал {caller}{added}; отвечай на это сообщение его автору ({target}), позвавшего не трогай"
+    note = f"тебя позвал {caller}{added}; прокомментируй сообщение от {target}"
     return display_name(replied.from_user), quoted, note
 
 
@@ -475,6 +470,23 @@ def strip_mention(text, username):
     """'слышь @goydik_bot пиво будешь' -> 'слышь пиво будешь'."""
     text = re.sub(rf"@{re.escape(username)}\b", "", text or "", flags=re.I)
     return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+async def load_joke_context(msg, context):
+    bot_username = username_key(context.bot.username)
+    mentions = []
+    entities = list(msg.parse_entities().items()) + list(msg.parse_caption_entities().items())
+    for entity, value in sorted(entities, key=lambda item: item[0].offset):
+        if entity.type == MessageEntity.TEXT_MENTION and entity.user and not entity.user.is_bot:
+            mentions.append(joke_admin.user_identity(entity.user))
+        elif entity.type == MessageEntity.MENTION and username_key(value) != bot_username:
+            mentions.append(Identity(value, username_key(value)))
+    replied = msg.reply_to_message
+    reply_user = replied.from_user if replied else None
+    reply = joke_admin.user_identity(reply_user) if reply_user and not reply_user.is_bot else None
+    sender = joke_admin.user_identity(msg.from_user)
+    text = strip_mention(msg.text or msg.caption, context.bot.username)
+    return await asyncio.to_thread(context.bot_data["jokes"].context, text, mentions, reply, sender)
 
 
 async def goydik_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -588,6 +600,7 @@ async def report_incident(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup(app):
+    await asyncio.to_thread(app.bot_data["jokes"].initialize)
     # The menu next to the input field in Telegram
     await app.bot.set_my_commands([
         BotCommand("gif", "Сделать гифку из картинки, видео или ссылки"),
@@ -595,21 +608,16 @@ async def startup(app):
         BotCommand("inc", "Сообщить о проблеме"),
         BotCommand("help", "Что умеет бот"),
     ])
-    await GIFS.load(app.bot)
-
-
-async def shutdown(app):
-    # Render stops the instance when it falls asleep: save GIFs learned in the last seconds
-    await GIFS.flush(app.bot)
 
 
 def build_app(token):
     # A few updates at once, so one long video doesn't block everyone else.
     # Not more: parallel ffmpeg runs would eat the free instance's memory
     app = (
-        Application.builder().token(token).post_init(startup).post_shutdown(shutdown)
+        Application.builder().token(token).post_init(startup)
         .concurrent_updates(4).build()
     )
+    app.bot_data["jokes"] = store_from_env()
     # Only new messages. Without this the bot would also answer posts in the incidents
     # channel and crash on edited messages (update.message is None there)
     new_msg = filters.UpdateType.MESSAGE
@@ -625,6 +633,9 @@ def build_app(token):
     app.add_handler(CommandHandler("gif", gif_command, filters=new_msg))
     app.add_handler(CommandHandler(["goydik", "g"], goydik_command, filters=new_msg))
     app.add_handler(CommandHandler("inc", report_incident, filters=new_msg))
+    app.add_handler(CommandHandler(joke_admin.COMMANDS, joke_admin.handle, filters=new_msg))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.Regex(joke_admin.COMMAND),
+                                   joke_admin.handle))
     app.add_handler(CommandHandler("id", show_id, filters=new_msg | filters.UpdateType.CHANNEL_POST))
     media = (
         filters.PHOTO | filters.ANIMATION | filters.VIDEO | filters.VIDEO_NOTE

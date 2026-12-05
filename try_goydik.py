@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ask Гойдик test messages through the real Gemini API and print his answers,
-to check prompt.txt / people.txt edits before deploying.
+to check prompt.txt edits and the current SQLite joke topics.
 
     python -X utf8 try_goydik.py            single messages, then the group dialog
     python -X utf8 try_goydik.py 3 7        only cases 3 and 7
@@ -23,6 +23,9 @@ if ENV_FILE.exists():
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 import goydik  # noqa: E402  after .env, so the key is there
+from jokes import Identity, store_from_env
+
+JOKES = store_from_env()
 
 logging.basicConfig(format="  [%(levelname)s %(name)s] %(message)s", level=logging.WARNING)
 logging.getLogger("goydik").setLevel(logging.INFO)  # "answered by <model>": main and fallback differ a lot
@@ -86,7 +89,10 @@ async def answer(who, text, recent, indent):
     """Ask Гойдик and print his answer (and the kind of message, if it isn't banter)."""
     trace = {}
     try:
-        reply = await goydik.ask([], PEOPLE[who], text, recent=recent, gifs=GIFS, trace=trace)
+        username = PEOPLE[who].rpartition("@")[2].removesuffix(")")
+        joke_context = await asyncio.to_thread(JOKES.context, text, sender=Identity(who, username))
+        reply = await goydik.ask([], PEOPLE[who], text, recent=recent, gifs=GIFS, trace=trace,
+                                 joke_context=joke_context)
     except goydik.GoydikError as e:
         reply = goydik.Reply(f"(ошибка: {e})")
     if trace.get("mood"):
@@ -120,6 +126,7 @@ async def dialog():
 async def main(args):
     if not goydik.enabled():
         sys.exit(f"Нет GEMINI_API_KEY: задай переменную окружения или положи её в {ENV_FILE}")
+    await asyncio.to_thread(JOKES.initialize)
     if args != ["dialog"]:
         picked = {int(a) for a in args if a.isdigit()}
         for n, (who, text) in enumerate(CASES, 1):
