@@ -1,10 +1,13 @@
-"""Гойдик: the chat's friend who roasts everyone, on top of the Gemini API.
+"""Гойдик: the chat's friend who roasts everyone, via an Anthropic gateway or Gemini.
 
 The persona lives in prompt.txt. The Telegram bot supplies relevant joke topics from SQLite.
 In groups Гойдик may also answer with one of the chat's own GIFs (see gifs.py).
 
 Env:
-    GEMINI_API_KEY          key from Google AI Studio (without it Гойдик is asleep)
+    ANTHROPIC_BASE_URL      opts into the Anthropic-compatible gateway when a key is set
+    ANTHROPIC_API_KEY       gateway key sent in x-api-key (or ANTHROPIC_AUTH_TOKEN for Bearer)
+    ANTHROPIC_MODEL         gateway model, defaults to claude-opus-5.5
+    GEMINI_API_KEY          key from Google AI Studio, used without a configured gateway
     GEMINI_MODEL            optional first fallback after gemini-4-hydrogen
     GEMINI_FALLBACK_MODEL   additional comma-separated fallbacks, by default
                             gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite
@@ -16,6 +19,8 @@ import logging
 import os
 import random
 import re
+import subprocess
+import tempfile
 import time
 from base64 import b64encode
 from pathlib import Path
@@ -26,6 +31,8 @@ import httpx
 log = logging.getLogger("goydik")
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+ANTHROPIC_MODEL = "claude-opus-5.5"
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 PRIMARY_MODEL = "gemini-4-hydrogen"
 DEFAULT_FALLBACK = "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
 # Overloaded (503), internal error (500) or this model's free quota is over (429):
@@ -134,8 +141,25 @@ class TryNext(Exception):
         self.user_text = user_text
 
 
+def anthropic_config():
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not base_url or not (token or key):
+        return None
+    if not base_url.endswith("/v1"):
+        base_url += "/v1"
+    headers = {"anthropic-version": "2023-06-01"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    else:
+        headers["x-api-key"] = key
+    model = os.environ.get("ANTHROPIC_MODEL", "").strip() or ANTHROPIC_MODEL
+    return f"{base_url}/messages", headers, model
+
+
 def enabled():
-    return bool(os.environ.get("GEMINI_API_KEY"))
+    return bool(anthropic_config() or os.environ.get("GEMINI_API_KEY"))
 
 
 PROMPT = PROMPT_FILE.read_text(encoding="utf-8").strip()
@@ -175,11 +199,9 @@ async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif
                 "и поставь её номер в gif, text — короткая подпись или пусто" if gifs else
                 "тебя просят кинуть гифку, а гифок у тебя пока нет: скажи это по-своему — "
                 "ты кидаешь гифки, которые люди показывают тебе")
-    body = request_body(system, chat_text(message, lines, used, mood), ANSWER_SCHEMA, temperature=1.1)
-    headers = {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}
-
-    async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
-        answer = await race(client, model_queue(), body, headers, answer_parser(len(gifs)))
+    content = chat_text(message, lines, used, mood)
+    answer = await generate(system, content, ANSWER_SCHEMA, 1.1, answer_parser(len(gifs)),
+                            transport, anthropic_config())
     if trace is not None:
         trace.update(answer, mood=mood)
     if answer["kind"] == "bait":
@@ -196,8 +218,7 @@ async def ask(history, author, text, recent=None, gifs=None, note=None, want_gif
 
 def answer_parser(gif_count):
     """Parser for the answer: {"kind", "text", "gif"}; `gif_count` GIFs were offered."""
-    def parse(data):
-        answer = json_reply(data)
+    def parse(answer):
         kind = answer.get("kind")
         text = answer.get("text") if isinstance(answer.get("text"), str) else ""
         gif = answer.get("gif")
@@ -212,7 +233,7 @@ def answer_parser(gif_count):
 async def describe_gif(data, mime_type, hint="", transport=None):
     """A short description of a GIF (its video bytes) for picking it as a reaction later.
     `hint`: what's known besides the picture, like its caption or file name."""
-    return await describe(DESCRIBE_PROMPT, data, mime_type, hint, transport)
+    return await describe(DESCRIBE_PROMPT, data, mime_type, hint, transport, animated=True)
 
 
 async def describe_photo(data, mime_type="image/jpeg", hint="", transport=None):
@@ -220,19 +241,41 @@ async def describe_photo(data, mime_type="image/jpeg", hint="", transport=None):
     return await describe(PHOTO_PROMPT, data, mime_type, hint, transport)
 
 
-async def describe(prompt, data, mime_type, hint, transport):
-    content = [
-        {"inline_data": {"mime_type": mime_type, "data": b64encode(data).decode()}},
-        {"text": hint or "(без подписи)"},
-    ]
-    body = request_body(prompt, content, DESCRIBE_SCHEMA, temperature=0.2)
-    headers = {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}
-    async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
-        return await race(client, model_queue(), body, headers, parse_about)
+async def describe(prompt, data, mime_type, hint, transport, *, animated=False):
+    gateway = anthropic_config()
+    images = [data]
+    if gateway and (animated or mime_type not in IMAGE_TYPES):
+        images = await asyncio.to_thread(animation_frames, data)
+        mime_type = "image/jpeg"
+    content = [{"inline_data": {"mime_type": mime_type, "data": b64encode(image).decode()}}
+               for image in images]
+    content.append({"text": hint or "(без подписи)"})
+    return await generate(prompt, content, DESCRIBE_SCHEMA, 0.2, parse_about, transport, gateway)
 
 
-def parse_about(data):
-    about = str(json_reply(data).get("about") or "").strip().rstrip(".")
+def animation_frames(data):
+    """Sample up to four frames for gateways that accept images but lack video input."""
+    from tg_gif import FFMPEG
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        source = folder / "animation"
+        source.write_bytes(data)
+        command = [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-t", "2", "-i", str(source),
+            "-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.5)',"
+                   "scale=480:480:force_original_aspect_ratio=decrease",
+            "-fps_mode", "vfr", "-frames:v", "4", "-threads", "1", str(folder / "frame-%02d.jpg"),
+        ]
+        subprocess.run(command, check=True, capture_output=True, timeout=15)
+        frames = [path.read_bytes() for path in sorted(folder.glob("frame-*.jpg"))]
+        if not frames:
+            raise GoydikError(BROKEN)
+        return frames
+
+
+def parse_about(answer):
+    about = str(answer.get("about") or "").strip().rstrip(".")
     if not about:
         raise TryNext(BROKEN)
     return about[:300]
@@ -257,6 +300,69 @@ def chat_text(message, lines, used, mood):
         "забудь про настрой и ответь как надо."
     )
     return "\n\n".join(parts)
+
+
+async def generate(system, content, schema, temperature, parse, transport, gateway):
+    async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
+        if gateway:
+            return await anthropic_answer(client, gateway, system, content, schema, parse)
+        body = request_body(system, content, schema, temperature)
+        headers = {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}
+        return await race(client, model_queue(), body, headers, parse)
+
+
+async def anthropic_answer(client, gateway, system, content, schema, parse):
+    url, headers, model = gateway
+    parts = content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if "inline_data" in part:
+                media = part["inline_data"]
+                parts.append({"type": "image", "source": {
+                    "type": "base64", "media_type": media["mime_type"], "data": media["data"],
+                }})
+            else:
+                parts.append({"type": "text", "text": part["text"]})
+
+    fields = {name: details["enum"] if "enum" in details else details["type"].lower()
+              for name, details in schema["properties"].items()}
+    system += (
+        "\n\nВерни только JSON-объект со всеми указанными полями, без Markdown. "
+        "Список означает допустимые значения поля. Поля: " + json.dumps(fields, ensure_ascii=False)
+    )
+    body = {
+        "model": model,
+        "system": system,
+        "messages": [{"role": "user", "content": parts}],
+        "max_tokens": 4096,
+    }
+    started = time.monotonic()
+    try:
+        response = await client.post(url, json=body, headers=headers)
+    except httpx.TimeoutException:
+        log.warning("anthropic gateway (model %s) timed out", model)
+        raise GoydikError(SLOW) from None
+    except httpx.RequestError as exc:
+        log.warning("anthropic gateway (model %s) connection failed: %s", model, type(exc).__name__)
+        raise GoydikError(BROKEN) from None
+    if response.status_code != 200:
+        log.warning("anthropic gateway returned HTTP %s (model %s)", response.status_code, model)
+        raise GoydikError(TIRED if response.status_code in {429, 500, 502, 503, 504, 529} else BROKEN)
+    try:
+        data = response.json()
+        if data.get("stop_reason") == "refusal":
+            raise GoydikError(BLOCKED)
+        text = "".join(part["text"] for part in data["content"] if part["type"] == "text").strip()
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        answer = parse(json_reply(fenced[1] if fenced else text))
+    except TryNext as exc:
+        raise GoydikError(exc.user_text) from None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        log.warning("invalid response from anthropic gateway (model %s)", model)
+        raise GoydikError(BROKEN) from None
+    log.info("answered by %s via anthropic gateway in %.1fs", model, time.monotonic() - started)
+    return answer
 
 
 def request_body(system, content, schema, temperature):
@@ -296,8 +402,7 @@ def reply_text(data):
     return text
 
 
-def json_reply(data):
-    text = reply_text(data)
+def json_reply(text):
     try:
         reply = json.loads(text)
     except json.JSONDecodeError:
@@ -424,6 +529,6 @@ async def attempt(client, model, body, headers, parse):
         # 400 "User location is not supported" and the like: another model won't help
         log.error("gemini %s (model %s): %s", r.status_code, model, error_info(r)[0])
         raise GoydikError(BROKEN)
-    answer = parse(r.json())
+    answer = parse(json_reply(reply_text(r.json())))
     log.info("answered by %s in %.1fs", model, time.monotonic() - started)
     return answer

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Ask Гойдик test messages through the real Gemini API and print his answers,
+"""Ask Гойдик test messages through the configured API and print his answers,
 to check prompt.txt edits and the current SQLite joke topics.
 
     python -X utf8 try_goydik.py            single messages, then the group dialog
     python -X utf8 try_goydik.py 3 7        only cases 3 and 7
     python -X utf8 try_goydik.py dialog     only the dialog (checks he doesn't repeat himself)
 
-The key is taken from GEMINI_API_KEY or from a .env file next to this script
-(a line GEMINI_API_KEY=...). Gemini doesn't serve some countries, there a VPN is needed.
+Provider settings come from the environment or a .env file next to this script.
+See README.md for the Anthropic gateway and Gemini settings.
 """
 import asyncio
 import logging
@@ -125,7 +125,7 @@ async def dialog():
 
 async def main(args):
     if not goydik.enabled():
-        sys.exit(f"Нет GEMINI_API_KEY: задай переменную окружения или положи её в {ENV_FILE}")
+        sys.exit(f"Задай ANTHROPIC_BASE_URL и ключ шлюза или GEMINI_API_KEY в окружении либо в {ENV_FILE}")
     await asyncio.to_thread(JOKES.initialize)
     if args != ["dialog"]:
         picked = {int(a) for a in args if a.isdigit()}

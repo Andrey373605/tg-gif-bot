@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Telegram bot: send it a picture / GIF / video / sticker / link, get back a GIF
-that can be saved to "My GIFs". Plain text goes to Гойдик (Gemini).
+that can be saved to "My GIFs". Plain text goes to Гойдик.
 
 In private chats everything works without commands. In groups the bot only
 reacts to commands: /gif, /goydik, /inc, /help, /id.
@@ -15,7 +15,7 @@ Env:
     JOKE_ADMIN_CHAT_ID  chat for joke commands, defaults to ADMIN_CHAT_ID
     GOYDIK_DB_PATH   path to the SQLite joke database
     TURSO_DATABASE_URL and TURSO_AUTH_TOKEN  enable the remote joke database
-    GEMINI_API_KEY  enables Гойдик, see goydik.py
+    ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY (or GEMINI_API_KEY) enable Гойдик, see goydik.py
 """
 import asyncio
 import hashlib
@@ -68,7 +68,7 @@ GIF_USAGE = (
     "или напиши /gif ссылка"
 )
 GOYDIK_USAGE = "спроси чё-нибудь, бро: /goydik как дела\nили ответь /goydik на сообщение 🍺"
-GOYDIK_ASLEEP = "Гойдик сейчас спит 😴 (не настроен ключ Gemini)"
+GOYDIK_ASLEEP = "Гойдик сейчас спит 😴 (не настроен доступ к модели)"
 INC_USAGE = (
     "Опиши проблему после команды, например:\n"
     "/inc кинул ссылку на пин, бот ответил ошибкой\n\n"
@@ -286,7 +286,7 @@ FILE_TIMEOUT = 30  # seconds for Telegram to hand over a file: the default 5 is 
 
 
 async def gif_about(bot, chat_id, anim, caption=None):
-    """What's on a GIF: from the collection, or asked from Gemini now and remembered.
+    """What's on a GIF: from the collection, or described by the model and remembered.
     None if it couldn't be described."""
     gif = GIFS.find(chat_id, anim.file_unique_id)
     if gif:
@@ -359,7 +359,7 @@ def recent_lines(chat_data, exclude_id):
 
 
 async def keep_typing(bot, chat_id):
-    """Telegram shows "typing..." for 5 seconds, and Gemini often thinks longer."""
+    """Telegram shows "typing..." for 5 seconds, and the model often takes longer."""
     while True:
         try:
             await bot.send_chat_action(chat_id, ChatAction.TYPING)
@@ -391,7 +391,7 @@ async def talk(msg, text, context, author=None, note=None):
         joke_context = await load_joke_context(msg, context)
         reply = await goydik.ask(history, author, text, recent=recent, gifs=gifs, note=note,
                                  want_gif=want_gif, joke_context=joke_context.text)
-        log.info("Gemini joke context: person=%r personal=%d common=%d message_id=%s",
+        log.info("Goydik joke context: person=%r personal=%d common=%d message_id=%s",
                  joke_context.person, joke_context.personal_count, joke_context.common_count, msg.message_id)
         ok = True
     except goydik.GoydikError as e:
@@ -403,7 +403,7 @@ async def talk(msg, text, context, author=None, note=None):
         typing.cancel()
     if reply is None:
         # A "reply and you're a loser" trap: Гойдик doesn't take the bait. Drop it from the
-        # group log too, or Gemini keeps seeing it and stays silent on every next message
+        # group log too, or the model keeps seeing it and stays silent on every next message
         forget(context.chat_data, msg.message_id)
         return
     sent = await send_gif(msg, reply) if reply.gif else None
