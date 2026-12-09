@@ -7,12 +7,14 @@ fetched directly and the file or its og:image / og:video preview is taken.
 import ipaddress
 import re
 import socket
+import subprocess
 from html import unescape
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
 import yt_dlp
+from imageio_ffmpeg import get_ffmpeg_exe
 
 MAX_BYTES = 50 * 1024 * 1024
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
@@ -27,6 +29,10 @@ ATTR_RE = re.compile(r'(\w[\w:-]*)\s*=\s*"([^"]*)"|(\w[\w:-]*)\s*=\s*\'([^\']*)\
 
 class LinkError(Exception):
     """Message for the user about why the link didn't work."""
+
+
+def is_image(path):
+    return path.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
 
 def check_public(url):
@@ -53,7 +59,7 @@ class QuietLogger:
     info = warning = error = debug
 
 
-def via_ytdlp(url, out_dir):
+def via_ytdlp(url, out_dir, *, prefer_video=False):
     opts = {
         "outtmpl": str(out_dir / "link.%(ext)s"),
         # Video-only stream is enough for a GIF, so no ffmpeg merge is needed
@@ -66,8 +72,20 @@ def via_ytdlp(url, out_dir):
         "noprogress": True,
         "logger": QuietLogger(),
     }
+    if prefer_video:
+        opts.update({
+            "format": (
+                "bv[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]/"
+                "b[height<=720][ext=mp4]/b[height<=720]/bv[height<=720]+ba/b/bv+ba/bv"
+            ),
+            "ffmpeg_location": get_ffmpeg_exe(),
+            "merge_output_format": "mp4",
+            "socket_timeout": 15,
+        })
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
+    if not info:
+        return None
     if info.get("_type") == "playlist":
         info = (info.get("entries") or [None])[0] or {}
     files = []
@@ -95,12 +113,17 @@ def meta_tags(html):
     return tags
 
 
-def fetch(client, url, out_dir, depth=0):
+def fetch(client, url, out_dir, depth=0, *, video_only=False, redirects=0):
     check_public(url)
     with client.stream("GET", url) as r:
+        if r.has_redirect_location:
+            if redirects >= 10:
+                raise LinkError("Слишком много перенаправлений по этой ссылке.")
+            target = urljoin(str(r.url), r.headers["location"])
+            return fetch(client, target, out_dir, depth, video_only=video_only, redirects=redirects + 1)
         r.raise_for_status()
         ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
-        if ctype in EXT_BY_TYPE:
+        if ctype in EXT_BY_TYPE and (not video_only or ctype.startswith("video/")):
             dst = out_dir / ("link" + EXT_BY_TYPE[ctype])
             size = 0
             with dst.open("wb") as f:
@@ -112,33 +135,62 @@ def fetch(client, url, out_dir, depth=0):
             return dst
         if ctype != "text/html" or depth > 0:
             raise LinkError("По ссылке нет ни картинки, ни видео.")
-        r.read()
-        html = r.text[:2_000_000]
+        body = bytearray()
+        for chunk in r.iter_bytes(chunk_size=65_536):
+            body.extend(chunk)
+            if len(body) >= 2_000_000:
+                break
+        html = body.decode(r.encoding or "utf-8", errors="replace")
         page_url = str(r.url)
 
     tags = meta_tags(html)
-    for key in ("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream", "og:image", "twitter:image"):
+    keys = ("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream")
+    if not video_only:
+        keys += ("og:image", "twitter:image")
+    for key in keys:
         media = tags.get(key)
         if media:
             try:
-                return fetch(client, urljoin(page_url, media), out_dir, depth + 1)
+                return fetch(client, urljoin(page_url, media), out_dir, depth + 1, video_only=video_only)
             except (LinkError, httpx.HTTPError):
                 continue
     raise LinkError("Не нашёл на этой странице ни картинки, ни видео.")
 
 
-def download(url, out_dir):
+def download(url, out_dir, *, prefer_video=False, video_only=False):
     """Save the media behind `url` into `out_dir` and return its path."""
     check_public(url)
     try:
-        path = via_ytdlp(url, out_dir)
-        if path:
+        path = via_ytdlp(url, out_dir, prefer_video=prefer_video)
+        if path and (not video_only or not is_image(path)):
             return path
     except yt_dlp.utils.DownloadError:
         pass  # not a video yt-dlp understands, try the page itself
     headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
-    with httpx.Client(headers=headers, follow_redirects=True, timeout=30) as client:
+    with httpx.Client(headers=headers, timeout=15) as client:
         try:
-            return fetch(client, url, out_dir)
+            return fetch(client, url, out_dir, video_only=video_only)
         except httpx.HTTPError:
             raise LinkError("Не получилось скачать по этой ссылке.")
+
+
+def prepare_video(src):
+    """Return an MP4 suitable for Telegram, keeping the complete clip and its audio."""
+    if src.stat().st_size > MAX_BYTES:
+        raise LinkError("Видео больше 50 МБ. Кинь ссылку на ролик поменьше.")
+    if src.suffix.lower() == ".mp4":
+        return src
+
+    dst = src.with_name("video.mp4")
+    try:
+        subprocess.run([
+            get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+            "-i", str(src), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+            "-c:a", "aac", "-movflags", "+faststart", str(dst),
+        ], check=True, timeout=120, capture_output=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        raise LinkError("Не получилось подготовить видео для Telegram.") from e
+    if dst.stat().st_size > MAX_BYTES:
+        raise LinkError("Видео больше 50 МБ. Кинь ссылку на ролик поменьше.")
+    return dst

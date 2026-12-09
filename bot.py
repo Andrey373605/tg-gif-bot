@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Telegram bot: send it a picture / GIF / video / sticker / link, get back a GIF
-that can be saved to "My GIFs". Plain text goes to Гойдик (Gemini).
+"""Telegram bot: send a video link to get the video, or make GIFs from media.
+Plain text goes to Гойдик (Gemini).
 
-In private chats everything works without commands. In groups the bot only
-reacts to commands: /gif, /goydik, /inc, /help, /id.
+In groups the bot responds to standalone video links, mentions, replies and commands.
 
 Env:
     BOT_TOKEN       token from @BotFather (required)
@@ -37,7 +36,7 @@ import joke_admin
 import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
 from jokes import Identity, store_from_env, username_key
-from links import LinkError, download
+from links import LinkError, download, is_image, prepare_video
 from tg_gif import convert
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -49,10 +48,10 @@ MAX_GIF = 50 * 1024 * 1024  # Bot API upload limit
 INC_COOLDOWN = 60  # seconds between reports from one user, so nobody can flood the admin
 
 HELP = (
-    "Я умею две вещи.\n\n"
-    "🎞 Гифки. Кинь картинку, GIF, видео, стикер или ссылку на них (Pinterest, TikTok, X, "
-    "Reddit и другие сайты, прямые ссылки на файлы), а я верну гифку, которую можно "
-    "сохранить в «Мои GIF». Из видео беру первые 20 секунд.\n\n"
+    "📹 Кинь ссылку на видео отдельным сообщением, и я пришлю ролик в этот чат. "
+    "Можно также написать /video ссылка или ответить /video на сообщение со ссылкой.\n\n"
+    "🎞 Гифки. В личке кинь картинку, GIF, видео, стикер или ссылку на картинку, "
+    "а я верну гифку, которую можно сохранить в «Мои GIF». Из видео беру первые 20 секунд.\n\n"
     "🍺 Гойдик. Просто напиши мне что-нибудь, и ответит Гойдик, свой пацан, который всех подъёбывает.\n\n"
     # {username} is filled from Telegram, so the text follows the bot whatever it's called
     "В групповых чатах отметь меня (@{username} вопрос), и ответит Гойдик. "
@@ -182,13 +181,51 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await gif_from_media(msg, media, suffix, context)
 
 
+async def video_from_url(msg, url, *, allow_image=False, automatic_group=False):
+    if "://" not in url:
+        url = "https://" + url
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        try:
+            src = await asyncio.to_thread(
+                download, url, tmp, prefer_video=True, video_only=not allow_image,
+            )
+            if is_image(src):
+                await convert_and_reply(msg, src, tmp)
+                return
+            video = await asyncio.to_thread(prepare_video, src)
+        except LinkError as e:
+            if not automatic_group:
+                await msg.reply_text(str(e))
+            return
+        except Exception:
+            log.exception("video link processing failed")
+            if not automatic_group:
+                await msg.reply_text("Не получилось скачать видео по этой ссылке 😿")
+            return
+
+        with video.open("rb") as f:
+            await msg.reply_video(f, filename="video.mp4", supports_streaming=True, write_timeout=120)
+
+
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     url = find_url(msg)
+    if url:
+        private = msg.chat.type == Chat.PRIVATE
+        await video_from_url(msg, url, allow_image=private, automatic_group=not private)
+
+
+async def video_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    url = find_url(msg)
+    if not url and msg.reply_to_message:
+        url = find_url(msg.reply_to_message)
     if not url:
-        await start(update, context)
+        await msg.reply_text("Напиши /video ссылка или ответь /video на сообщение со ссылкой.")
         return
-    await gif_from_url(msg, url, context)
+    await video_from_url(msg, url)
 
 
 async def gif_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -610,6 +647,7 @@ async def startup(app):
     # The menu next to the input field in Telegram
     await app.bot.set_my_commands([
         BotCommand("gif", "Сделать гифку из картинки, видео или ссылки"),
+        BotCommand("video", "Прислать видео по ссылке"),
         BotCommand("goydik", "Спросить Гойдика"),
         BotCommand("inc", "Сообщить о проблеме"),
         BotCommand("help", "Что умеет бот"),
@@ -627,7 +665,6 @@ def build_app(token):
     # Only new messages. Without this the bot would also answer posts in the incidents
     # channel and crash on edited messages (update.message is None there)
     new_msg = filters.UpdateType.MESSAGE
-    # Groups get commands and @mentions; everything else works only in private chats
     private = new_msg & filters.ChatType.PRIVATE
     groups = new_msg & filters.ChatType.GROUPS
     mention = filters.Entity("mention") | filters.CaptionEntity("mention")
@@ -639,6 +676,7 @@ def build_app(token):
     app.add_handler(CallbackQueryHandler(joke_menu.handle_callback, pattern=joke_menu.CALLBACK))
     app.add_handler(CommandHandler(["start", "help"], start, filters=new_msg))
     app.add_handler(CommandHandler("gif", gif_command, filters=new_msg))
+    app.add_handler(CommandHandler("video", video_command, filters=new_msg))
     app.add_handler(CommandHandler(["goydik", "g"], goydik_command, filters=new_msg))
     app.add_handler(CommandHandler("inc", report_incident, filters=new_msg))
     app.add_handler(CommandHandler("jokes", joke_menu.open_menu, filters=private | groups))
@@ -650,11 +688,14 @@ def build_app(token):
         filters.PHOTO | filters.ANIMATION | filters.VIDEO | filters.VIDEO_NOTE
         | filters.Sticker.ALL | filters.Document.ALL
     )
+    link = filters.Entity("url") | filters.Entity("text_link")
+    standalone_url = filters.Entity("url") & filters.Regex(r"^\s*\S+\s*$")
+    app.add_handler(MessageHandler(groups & standalone_url, handle_link))
     # One handler for tags and replies: both may come in one message, and only the first
     # matching handler of a group runs
     app.add_handler(MessageHandler(groups & (mention | filters.REPLY) & ~filters.COMMAND, group_goydik))
     app.add_handler(MessageHandler(private & media, handle_media))
-    app.add_handler(MessageHandler(private & (filters.Entity("url") | filters.Entity("text_link")), handle_link))
+    app.add_handler(MessageHandler(private & link & ~filters.COMMAND, handle_link))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, private_text))
     app.add_handler(MessageHandler(private & ~filters.COMMAND, start))
     return app
