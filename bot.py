@@ -14,6 +14,7 @@ Env:
     JOKE_ADMIN_CHAT_ID  chat for joke commands, defaults to ADMIN_CHAT_ID
     GOYDIK_DB_PATH   path to the SQLite joke database
     TURSO_DATABASE_URL and TURSO_AUTH_TOKEN  enable the remote joke database
+    TELEGRAM_API_ID and TELEGRAM_API_HASH    enable live group rosters for /all
     GEMINI_API_KEY  enables Гойдик, see goydik.py
 """
 import asyncio
@@ -30,15 +31,18 @@ from pathlib import Path
 
 from telegram import BotCommand, Chat, MessageEntity, Update
 from telegram.constants import ChatAction, ChatMemberStatus, ParseMode
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
     MessageHandler, filters,
 )
+from telethon.errors import ChatAdminRequiredError, RPCError
 
 import goydik
 import joke_admin
 import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
+from group_members import IncompleteGroupRoster, SavedGroupRoster, TelegramGroupRoster
 from jokes import Identity, store_from_env, username_key
 from links import LinkError, download, is_image, prepare_video
 from tg_gif import convert
@@ -64,7 +68,7 @@ HELP = (
     "Если отметить меня в ответ на чьё-то сообщение, Гойдик его прокомментирует. "
     "А чтобы продолжить разговор, просто ответь на сообщение Гойдика.\n"
     "Остальное в группах — командами:\n"
-    "@all - отметить известных боту участников группы\n"
+    "/all или @all — отметить участников группы\n"
     "/gif — ответь этой командой на картинку, видео или ссылку, или напиши /gif ссылка\n"
     "/goydik вопрос — тоже спросить Гойдика\n"
     "/inc описание — сообщить о проблеме с ботом"
@@ -308,6 +312,14 @@ def describe_message(msg, username):
     return " ".join(parts)
 
 
+def saved_group_roster(context, chat_id):
+    roster = context.chat_data.get("saved_group_roster")
+    if roster is None:
+        roster = SavedGroupRoster(context.bot_data["jokes"], chat_id)
+        context.chat_data["saved_group_roster"] = roster
+    return roster
+
+
 async def record_group_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.chat_member:
         event = update.chat_member
@@ -327,19 +339,38 @@ async def record_group_members(update: Update, context: ContextTypes.DEFAULT_TYP
             observations[event.left_chat_member] = False
     members = [(user.id, user.full_name, active) for user, active in observations.items() if not user.is_bot]
     if members:
-        await asyncio.to_thread(context.bot_data["jokes"].record_group_members,
-                                event.chat.id, members, int(event.date.timestamp()), update.update_id)
+        await saved_group_roster(context, event.chat.id).observe(
+            members, int(event.date.timestamp()), update.update_id,
+        )
 
 
 async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    members = await asyncio.to_thread(context.bot_data["jokes"].group_members, msg.chat_id)
+    live_roster = context.bot_data["live_group_roster"]
+    if live_roster is None:
+        members = await saved_group_roster(context, msg.chat_id).members()
+    else:
+        try:
+            member_count = await context.bot.get_chat_member_count(msg.chat_id)
+            members = await live_roster.members(msg.chat_id, member_count)
+        except (ChatAdminRequiredError, IncompleteGroupRoster):
+            await msg.reply_text("Telegram не дал полный список участников. Проверь мои права в группе и повтори /all.")
+            return
+        except (OSError, RPCError, TelegramError) as error:
+            log.warning("Could not load group roster for %s (%s)", msg.chat_id, type(error).__name__)
+            await msg.reply_text("Не удалось получить список участников из Telegram. Попробуй /all позже.")
+            return
     if not members:
-        await msg.reply_text("Я пока не знаю участников этой группы.")
+        await msg.reply_text("Пока некого отметить в этой группе.")
         return
     mentions = [f'<a href="tg://user?id={user_id}">{escape(name[:48])}</a>' for user_id, name in members]
     for start in range(0, len(mentions), MENTIONS_PER_MESSAGE):
-        await msg.reply_text(" ".join(mentions[start:start + MENTIONS_PER_MESSAGE]), parse_mode=ParseMode.HTML)
+        text = " ".join(mentions[start:start + MENTIONS_PER_MESSAGE])
+        try:
+            await msg.reply_text(text, parse_mode=ParseMode.HTML)
+        except RetryAfter as error:
+            await asyncio.sleep(error.retry_after)
+            await msg.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -686,7 +717,8 @@ async def report_incident(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def startup(app):
     store = app.bot_data["jokes"]
     await asyncio.to_thread(store.initialize)
-    await asyncio.to_thread(store.initialize_group_members)
+    if app.bot_data["live_group_roster"] is None:
+        await asyncio.to_thread(store.initialize_group_members)
     # The menu next to the input field in Telegram
     await app.bot.set_my_commands([
         BotCommand("gif", "Сделать гифку из картинки, видео или ссылки"),
@@ -697,14 +729,21 @@ async def startup(app):
     ])
 
 
+async def shutdown(app):
+    live_roster = app.bot_data["live_group_roster"]
+    if live_roster is not None:
+        await live_roster.close()
+
+
 def build_app(token):
     # A few updates at once, so one long video doesn't block everyone else.
     # Not more: parallel ffmpeg runs would eat the free instance's memory
     app = (
-        Application.builder().token(token).post_init(startup)
+        Application.builder().token(token).post_init(startup).post_shutdown(shutdown)
         .concurrent_updates(4).build()
     )
     app.bot_data["jokes"] = store_from_env()
+    app.bot_data["live_group_roster"] = TelegramGroupRoster.from_env(token)
     # Only new messages. Without this the bot would also answer posts in the incidents
     # channel and crash on edited messages (update.message is None there)
     new_msg = filters.UpdateType.MESSAGE
@@ -713,14 +752,16 @@ def build_app(token):
     mention = filters.Entity("mention") | filters.CaptionEntity("mention")
     tag_all_filter = filters.Regex(TAG_ALL) | filters.CaptionRegex(TAG_ALL)
 
-    app.add_handler(MessageHandler(groups, record_group_members), group=-3)
-    app.add_handler(ChatMemberHandler(record_group_members, ChatMemberHandler.CHAT_MEMBER), group=-3)
+    if app.bot_data["live_group_roster"] is None:
+        app.add_handler(MessageHandler(groups, record_group_members), group=-3)
+        app.add_handler(ChatMemberHandler(record_group_members, ChatMemberHandler.CHAT_MEMBER), group=-3)
     # Group -1 runs before the handlers below and doesn't stop them
     app.add_handler(MessageHandler(groups, record_group_message), group=-1)
 
     app.add_handler(MessageHandler((private | groups) & filters.TEXT, joke_menu.handle_text), group=-2)
     app.add_handler(CallbackQueryHandler(joke_menu.handle_callback, pattern=joke_menu.CALLBACK))
     app.add_handler(CommandHandler(["start", "help"], start, filters=new_msg))
+    app.add_handler(CommandHandler("all", tag_all, filters=groups))
     app.add_handler(CommandHandler("gif", gif_command, filters=new_msg))
     app.add_handler(CommandHandler("video", video_command, filters=new_msg))
     app.add_handler(CommandHandler(["goydik", "g"], goydik_command, filters=new_msg))

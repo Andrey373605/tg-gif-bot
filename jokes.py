@@ -161,11 +161,11 @@ class JokeStore:
                           (group_members.event_time, group_members.update_id)
                 """, (chat_id, user_id, name, int(active), event_time, update_id))
 
-    def group_members(self, chat_id):
+    def group_member_records(self, chat_id):
         with self.connection() as db:
             return db.execute("""
-                SELECT user_id, name FROM group_members
-                WHERE chat_id = ? AND active = 1 ORDER BY user_id
+                SELECT user_id, name, active, event_time, update_id FROM group_members
+                WHERE chat_id = ?
             """, (chat_id,)).fetchall()
 
     def import_people(self, db):
