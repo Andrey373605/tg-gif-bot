@@ -36,13 +36,13 @@ from telegram.ext import (
     Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
     MessageHandler, filters,
 )
-from telethon.errors import ChatAdminRequiredError, RPCError
+from telethon.errors import ChannelInvalidError, ChannelPrivateError, ChatAdminRequiredError, RPCError
 
 import goydik
 import joke_admin
 import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
-from group_members import IncompleteGroupRoster, SavedGroupRoster, TelegramGroupRoster
+from group_members import GroupPeerUnavailable, IncompleteGroupRoster, SavedGroupRoster, TelegramGroupRoster
 from jokes import Identity, store_from_env, username_key
 from links import LinkError, download, is_image, prepare_video
 from tg_gif import convert
@@ -355,6 +355,10 @@ async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
             members = await live_roster.members(msg.chat_id, member_count)
         except (ChatAdminRequiredError, IncompleteGroupRoster):
             await msg.reply_text("Telegram не дал полный список участников. Проверь мои права в группе и повтори /all.")
+            return
+        except (GroupPeerUnavailable, ChannelInvalidError, ChannelPrivateError) as error:
+            log.warning("Could not access MTProto group %s (%s)", msg.chat_id, type(error).__name__)
+            await msg.reply_text("Telegram не дал открыть эту группу через MTProto. Проверь, что я в группе, и повтори /all.")
             return
         except (OSError, RPCError, TelegramError) as error:
             log.warning("Could not load group roster for %s (%s)", msg.chat_id, type(error).__name__)

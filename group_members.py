@@ -15,6 +15,10 @@ class IncompleteGroupRoster(Exception):
     """Telegram returned fewer participants than the group member count."""
 
 
+class GroupPeerUnavailable(Exception):
+    """Telethon could not resolve the Bot API chat ID to an MTProto peer."""
+
+
 class TelegramGroupRoster:
     def __init__(self, token, api_id, api_hash):
         self._token = token
@@ -41,17 +45,16 @@ class TelegramGroupRoster:
         await self._client.disconnect()
 
     async def members(self, chat_id, expected_count):
-        peer_id, peer_type = utils.resolve_id(chat_id)
-        if peer_type is types.PeerChat:
-            peer = types.InputPeerChat(peer_id)
-        else:
-            # Telegram allows bots to use a zero access hash when only the Bot API chat ID is known.
-            peer = types.InputPeerChannel(peer_id, access_hash=0)
         async with asyncio.timeout(20):
             async with self._connect_lock:
                 if not self._authorized or not self._client.is_connected():
                     await self._client.start(bot_token=self._token)
                     self._authorized = True
+            try:
+                # Resolve the chat first so Telethon can fetch and cache the supergroup's access hash.
+                peer = await self._client.get_input_entity(chat_id)
+            except ValueError as error:
+                raise GroupPeerUnavailable from error
             users = await self._client.get_participants(peer)
         if len(users) < expected_count:
             raise IncompleteGroupRoster
