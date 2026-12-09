@@ -134,6 +134,40 @@ class JokeStore:
             if self.path is not None:
                 db.execute("PRAGMA user_version = 1")
 
+    def initialize_group_members(self):
+        with self.connection() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS group_members (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    active INTEGER NOT NULL,
+                    event_time INTEGER NOT NULL,
+                    update_id INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, user_id)
+                )
+            """)
+
+    def record_group_members(self, chat_id, members, event_time, update_id):
+        with self.connection(write=True) as db:
+            for user_id, name, active in members:
+                db.execute("""
+                    INSERT INTO group_members (chat_id, user_id, name, active, event_time, update_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                        name = excluded.name, active = excluded.active,
+                        event_time = excluded.event_time, update_id = excluded.update_id
+                    WHERE (excluded.event_time, excluded.update_id) >=
+                          (group_members.event_time, group_members.update_id)
+                """, (chat_id, user_id, name, int(active), event_time, update_id))
+
+    def group_members(self, chat_id):
+        with self.connection() as db:
+            return db.execute("""
+                SELECT user_id, name FROM group_members
+                WHERE chat_id = ? AND active = 1 ORDER BY user_id
+            """, (chat_id,)).fetchall()
+
     def import_people(self, db):
         profiles = []
         jokes_by_name = {}

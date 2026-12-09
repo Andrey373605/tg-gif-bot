@@ -25,11 +25,15 @@ import secrets
 import tempfile
 import time
 from collections import deque
+from html import escape
 from pathlib import Path
 
 from telegram import BotCommand, Chat, MessageEntity, Update
-from telegram.constants import ChatAction
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.constants import ChatAction, ChatMemberStatus, ParseMode
+from telegram.ext import (
+    Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
+    MessageHandler, filters,
+)
 
 import goydik
 import joke_admin
@@ -46,6 +50,8 @@ log = logging.getLogger("bot")
 MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API can't download larger files
 MAX_GIF = 50 * 1024 * 1024  # Bot API upload limit
 INC_COOLDOWN = 60  # seconds between reports from one user, so nobody can flood the admin
+TAG_ALL = re.compile(r"(?<![\w@])@all(?![\w@])", re.IGNORECASE)
+MENTIONS_PER_MESSAGE = 30
 
 HELP = (
     "📹 Кинь ссылку на видео отдельным сообщением, и я пришлю ролик в этот чат. "
@@ -58,6 +64,7 @@ HELP = (
     "Если отметить меня в ответ на чьё-то сообщение, Гойдик его прокомментирует. "
     "А чтобы продолжить разговор, просто ответь на сообщение Гойдика.\n"
     "Остальное в группах — командами:\n"
+    "@all - отметить известных боту участников группы\n"
     "/gif — ответь этой командой на картинку, видео или ссылку, или напиши /gif ссылка\n"
     "/goydik вопрос — тоже спросить Гойдика\n"
     "/inc описание — сообщить о проблеме с ботом"
@@ -299,6 +306,40 @@ def describe_message(msg, username):
     if text:
         parts.append(text)
     return " ".join(parts)
+
+
+async def record_group_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.chat_member:
+        event = update.chat_member
+        if event.chat.type not in (Chat.GROUP, Chat.SUPERGROUP):
+            return
+        member = event.new_chat_member
+        active = member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR,
+                                   ChatMemberStatus.MEMBER) or getattr(member, "is_member", False)
+        observations = {member.user: active}
+    else:
+        event = update.message
+        observations = {}
+        if event.from_user and not event.sender_chat:
+            observations[event.from_user] = True
+        observations.update(dict.fromkeys(event.new_chat_members, True))
+        if event.left_chat_member:
+            observations[event.left_chat_member] = False
+    members = [(user.id, user.full_name, active) for user, active in observations.items() if not user.is_bot]
+    if members:
+        await asyncio.to_thread(context.bot_data["jokes"].record_group_members,
+                                event.chat.id, members, int(event.date.timestamp()), update.update_id)
+
+
+async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    members = await asyncio.to_thread(context.bot_data["jokes"].group_members, msg.chat_id)
+    if not members:
+        await msg.reply_text("Я пока не знаю участников этой группы.")
+        return
+    mentions = [f'<a href="tg://user?id={user_id}">{escape(name[:48])}</a>' for user_id, name in members]
+    for start in range(0, len(mentions), MENTIONS_PER_MESSAGE):
+        await msg.reply_text(" ".join(mentions[start:start + MENTIONS_PER_MESSAGE]), parse_mode=ParseMode.HTML)
 
 
 async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -643,7 +684,9 @@ async def report_incident(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup(app):
-    await asyncio.to_thread(app.bot_data["jokes"].initialize)
+    store = app.bot_data["jokes"]
+    await asyncio.to_thread(store.initialize)
+    await asyncio.to_thread(store.initialize_group_members)
     # The menu next to the input field in Telegram
     await app.bot.set_my_commands([
         BotCommand("gif", "Сделать гифку из картинки, видео или ссылки"),
@@ -668,7 +711,10 @@ def build_app(token):
     private = new_msg & filters.ChatType.PRIVATE
     groups = new_msg & filters.ChatType.GROUPS
     mention = filters.Entity("mention") | filters.CaptionEntity("mention")
+    tag_all_filter = filters.Regex(TAG_ALL) | filters.CaptionRegex(TAG_ALL)
 
+    app.add_handler(MessageHandler(groups, record_group_members), group=-3)
+    app.add_handler(ChatMemberHandler(record_group_members, ChatMemberHandler.CHAT_MEMBER), group=-3)
     # Group -1 runs before the handlers below and doesn't stop them
     app.add_handler(MessageHandler(groups, record_group_message), group=-1)
 
@@ -690,6 +736,7 @@ def build_app(token):
     )
     link = filters.Entity("url") | filters.Entity("text_link")
     standalone_url = filters.Entity("url") & filters.Regex(r"^\s*\S+\s*$")
+    app.add_handler(MessageHandler(groups & tag_all_filter & ~filters.COMMAND, tag_all))
     app.add_handler(MessageHandler(groups & standalone_url, handle_link))
     # One handler for tags and replies: both may come in one message, and only the first
     # matching handler of a group runs
