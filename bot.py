@@ -396,6 +396,7 @@ async def briefly_entries(msg, context, history, *, topic, author_id, count, sta
         try:
             result = await live_roster.recent_messages(
                 msg.chat_id, topic_id=topic, before=msg.message_id, start_at=start_at, author_id=author_id,
+                limit=count or briefly.MAX_MESSAGES,
             )
         except RestrictedHistory:
             return entries, "Telegram ограничивает доступ к истории. Ответь /briefly на первое пропущенное сообщение."
@@ -408,8 +409,13 @@ async def briefly_entries(msg, context, history, *, topic, author_id, count, sta
             for entry in result.entries:
                 if entry.id not in history.messages:
                     history.record(entry)
-            if start_at is None and any(entry.topic_id == topic for entry in history.messages.values()):
+            if (start_at is None and count is None and not result.retry_after
+                    and any(entry.topic_id == topic for entry in history.messages.values())):
                 history.backfilled_topics.add(topic)
+        if result.retry_after:
+            seconds = result.retry_after
+            wait = f"{seconds} сек" if seconds < 60 else f"{(seconds + 59) // 60} мин"
+            return entries, f"Telegram временно ограничил загрузку истории. Попробуй снова через {wait}."
         if not result.entries and not entries:
             return entries, "Telegram не вернул сообщений за этот промежуток."
         return entries, ""
@@ -473,7 +479,7 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if notice:
                 heading += f"\n{notice} В сводке только уже полученные сообщения."
             await msg.reply_text(f"{heading}\n\n{summary}")
-            if author_id is not None and count is None:
+            if author_id is not None and count is None and not notice:
                 history.mark_summarized(key, entries[-1].id)
         else:
             await msg.reply_text("Не получилось сделать пересказ. Попробуй /briefly позже.")

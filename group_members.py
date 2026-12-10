@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
+import math
 import os
+import time
 from datetime import datetime
 from typing import NamedTuple
 
 from telethon import TelegramClient, functions, types, utils
-from telethon.errors import RPCError
+from telethon.errors import FloodWaitError, RPCError
 from telethon.sessions import MemorySession
 
 import briefly
@@ -33,6 +35,7 @@ class GroupHistory(NamedTuple):
     entries: list[briefly.Entry]
     shared: bool
     visible_since: datetime | None = None
+    retry_after: int = 0
 
 
 class TelegramGroupRoster:
@@ -43,6 +46,8 @@ class TelegramGroupRoster:
             connection_retries=1, request_retries=1, flood_sleep_threshold=0,
         )
         self._connect_lock = asyncio.Lock()
+        self._history_lock = asyncio.Lock()
+        self._history_retry_at = 0.0
         self._authorized = False
 
     @classmethod
@@ -80,29 +85,42 @@ class TelegramGroupRoster:
         return [(user.id, utils.get_display_name(user).strip() or str(user.id))
                 for user in users if isinstance(user, types.User) and not user.bot and not user.deleted]
 
-    async def recent_messages(self, chat_id, *, topic_id, before, start_at, author_id):
-        async with asyncio.timeout(20):
-            peer = await self._peer(chat_id)
-            full = await self._client(functions.channels.GetFullChannelRequest(peer))
-            shared = not full.full_chat.hidden_prehistory
-            visible_since = None
-            if not shared and start_at is None:
-                visible_since = await self._member_since(peer, before, author_id)
-            lower = max(before - HISTORY_ID_LIMIT, start_at or 1, topic_id or 1,
-                        full.full_chat.available_min_id or 1)
-            entries = []
-            # Bots can request channel messages by ID, but cannot call messages.getHistory.
-            for end in range(before, lower, -HISTORY_BATCH):
-                ids = list(range(end - 1, max(lower, end - HISTORY_BATCH) - 1, -1))
-                batch = await self._client.get_messages(peer, ids=ids)
-                for message in batch:
-                    entry = history_entry(message, topic_id, visible_since)
-                    if entry is not None:
-                        entries.append(entry)
-                if len(entries) >= briefly.MAX_MESSAGES:
-                    break
+    async def recent_messages(self, chat_id, *, topic_id, before, start_at, author_id, limit=briefly.MAX_MESSAGES):
+        entries = []
+        shared = False
+        visible_since = None
+        async with self._history_lock:
+            retry_after = max(0, math.ceil(self._history_retry_at - time.monotonic()))
+            if retry_after:
+                return GroupHistory([], False, retry_after=retry_after)
+
+            try:
+                async with asyncio.timeout(20):
+                    peer = await self._peer(chat_id)
+                    full = await self._client(functions.channels.GetFullChannelRequest(peer))
+                    shared = not full.full_chat.hidden_prehistory
+                    if not shared and start_at is None:
+                        visible_since = await self._member_since(peer, before, author_id)
+                    lower = max(before - HISTORY_ID_LIMIT, start_at or 1, topic_id or 1,
+                                full.full_chat.available_min_id or 1)
+                    # Bots can request channel messages by ID, but cannot call messages.getHistory.
+                    for end in range(before, lower, -HISTORY_BATCH):
+                        ids = list(range(end - 1, max(lower, end - HISTORY_BATCH) - 1, -1))
+                        batch = await self._client.get_messages(peer, ids=ids)
+                        for message in batch:
+                            entry = history_entry(message, topic_id, visible_since)
+                            if entry is not None:
+                                entries.append(entry)
+                        if len(entries) >= limit:
+                            break
+            except FloodWaitError as error:
+                retry_after = max(1, error.seconds)
+                self._history_retry_at = time.monotonic() + retry_after
+                log.warning("Telegram paused /briefly history for %ss in group %s (%s, %s messages fetched)",
+                            retry_after, chat_id, type(error.request).__name__, len(entries))
+
         entries.sort(key=lambda entry: entry.id)
-        return GroupHistory(entries[-briefly.MAX_MESSAGES:], shared, visible_since)
+        return GroupHistory(entries[-limit:], shared, visible_since, retry_after)
 
     async def _member_since(self, peer, command_id, author_id):
         if author_id is None:
@@ -110,6 +128,8 @@ class TelegramGroupRoster:
         member = types.InputPeerUserFromMessage(peer, command_id, author_id)
         try:
             result = await self._client(functions.channels.GetParticipantRequest(peer, member))
+        except FloodWaitError:
+            raise
         except RPCError as error:
             raise RestrictedHistory from error
         participant = result.participant
