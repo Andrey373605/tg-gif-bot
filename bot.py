@@ -43,7 +43,7 @@ import goydik
 import joke_admin
 import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
-from group_members import GroupPeerUnavailable, IncompleteGroupRoster, TelegramGroupRoster
+from group_members import GroupPeerUnavailable, IncompleteGroupRoster, RestrictedHistory, TelegramGroupRoster
 from jokes import Identity, store_from_env, username_key
 from links import LinkError, download, is_image, prepare_video
 from tg_gif import convert
@@ -377,7 +377,42 @@ async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 def topic_id(msg):
-    return msg.message_thread_id if msg.is_topic_message else None
+    return msg.message_thread_id if msg.is_topic_message and msg.message_thread_id != 1 else None
+
+
+async def briefly_entries(msg, context, history, *, topic, author_id, count, start_at):
+    scope = dict(topic_id=topic, author_id=author_id, before=msg.message_id,
+                 now=msg.date, start_at=start_at, count=count)
+    async with history.backfill_lock:
+        entries = history.select(**scope)
+        if topic in history.backfilled_topics or (count is not None and len(entries) >= count):
+            return entries, ""
+        live_roster = context.bot_data["live_group_roster"]
+        if msg.chat.type != Chat.SUPERGROUP:
+            return entries, "" if entries else "Telegram выдаёт старую переписку через эту команду в супергруппах."
+        if live_roster is None:
+            return entries, "" if entries else "Для загрузки истории нужны ключи Telegram, которые используются для /all."
+
+        try:
+            result = await live_roster.recent_messages(
+                msg.chat_id, topic_id=topic, before=msg.message_id, start_at=start_at, author_id=author_id,
+            )
+        except RestrictedHistory:
+            return entries, "Telegram ограничивает доступ к истории. Ответь /briefly на первое пропущенное сообщение."
+        except (GroupPeerUnavailable, OSError, RPCError) as error:
+            log.warning("Could not load /briefly history for %s (%s)", msg.chat_id, type(error).__name__)
+            return entries, "Мне не удалось загрузить историю из Telegram."
+
+        entries = history.select(**scope, fetched=result.entries, visible_since=result.visible_since)
+        if result.shared and result.entries:
+            for entry in result.entries:
+                if entry.id not in history.messages:
+                    history.record(entry)
+            if start_at is None and any(entry.topic_id == topic for entry in history.messages.values()):
+                history.backfilled_topics.add(topic)
+        if not result.entries and not entries:
+            return entries, "Telegram не вернул сообщений за этот промежуток."
+        return entries, ""
 
 
 async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -398,8 +433,7 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     history = context.chat_data.get("briefly")
     if history is None:
-        await msg.reply_text("Пока я не успел получить сообщения для пересказа.")
-        return
+        history = context.chat_data["briefly"] = briefly.History()
 
     topic = topic_id(msg)
     author_id = msg.from_user.id if msg.from_user and not msg.sender_chat else None
@@ -409,16 +443,19 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     replied = msg.reply_to_message
-    start_at = replied.message_id if replied and topic_id(replied) == topic else None
-    entries = history.select(topic_id=topic, author_id=author_id, before=msg.message_id,
-                             now=msg.date, start_at=start_at, count=count)
-    if not entries:
-        await msg.reply_text("В этом промежутке у меня нет сообщений для пересказа.")
-        return
+    start_at = None
+    if count is None and replied and replied.chat_id == msg.chat_id and topic_id(replied) == topic:
+        start_at = replied.message_id
 
     history.in_progress.add(key)
     typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, topic))
     try:
+        entries, notice = await briefly_entries(msg, context, history, topic=topic, author_id=author_id,
+                                               count=count, start_at=start_at)
+        if not entries:
+            await msg.reply_text(notice or "В этом промежутке новых сообщений пока нет.")
+            return
+
         try:
             summary = await goydik.summarize([(entry.author, entry.text) for entry in entries])
         except goydik.GoydikError:
@@ -431,6 +468,10 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 heading = f"Кратко по переписке ({len(entries)} из {count} запрошенных сообщений)"
             else:
                 heading = f"Кратко по переписке ({len(entries)} сообщ.)"
+            if entries[-1].date < msg.date - briefly.FIRST_LOOKBACK:
+                heading += "\nПоследнее сообщение в пересказе было больше суток назад."
+            if notice:
+                heading += f"\n{notice} В сводке только уже полученные сообщения."
             await msg.reply_text(f"{heading}\n\n{summary}")
             if author_id is not None and count is None:
                 history.mark_summarized(key, entries[-1].id)

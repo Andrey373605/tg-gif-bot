@@ -1,14 +1,20 @@
-"""Fetch live Telegram group rosters over MTProto."""
+"""Read Telegram group members and messages over MTProto."""
 
 import asyncio
 import logging
 import os
+from datetime import datetime
+from typing import NamedTuple
 
-from telethon import TelegramClient, types, utils
+from telethon import TelegramClient, functions, types, utils
+from telethon.errors import RPCError
 from telethon.sessions import MemorySession
 
+import briefly
 
 log = logging.getLogger(__name__)
+HISTORY_BATCH = 100
+HISTORY_ID_LIMIT = 1000
 
 
 class IncompleteGroupRoster(Exception):
@@ -17,6 +23,16 @@ class IncompleteGroupRoster(Exception):
 
 class GroupPeerUnavailable(Exception):
     """Telethon could not resolve the Bot API chat ID to an MTProto peer."""
+
+
+class RestrictedHistory(Exception):
+    """Telegram did not confirm how far back this member can see."""
+
+
+class GroupHistory(NamedTuple):
+    entries: list[briefly.Entry]
+    shared: bool
+    visible_since: datetime | None = None
 
 
 class TelegramGroupRoster:
@@ -44,19 +60,82 @@ class TelegramGroupRoster:
     async def close(self):
         await self._client.disconnect()
 
+    async def _peer(self, chat_id):
+        async with self._connect_lock:
+            if not self._authorized or not self._client.is_connected():
+                await self._client.start(bot_token=self._token)
+                self._authorized = True
+        try:
+            # Resolving it first supplies the supergroup's access hash.
+            return await self._client.get_input_entity(chat_id)
+        except ValueError as error:
+            raise GroupPeerUnavailable from error
+
     async def members(self, chat_id, expected_count):
         async with asyncio.timeout(20):
-            async with self._connect_lock:
-                if not self._authorized or not self._client.is_connected():
-                    await self._client.start(bot_token=self._token)
-                    self._authorized = True
-            try:
-                # Resolve the chat first so Telethon can fetch and cache the supergroup's access hash.
-                peer = await self._client.get_input_entity(chat_id)
-            except ValueError as error:
-                raise GroupPeerUnavailable from error
+            peer = await self._peer(chat_id)
             users = await self._client.get_participants(peer)
         if len(users) < expected_count:
             raise IncompleteGroupRoster
         return [(user.id, utils.get_display_name(user).strip() or str(user.id))
                 for user in users if isinstance(user, types.User) and not user.bot and not user.deleted]
+
+    async def recent_messages(self, chat_id, *, topic_id, before, start_at, author_id):
+        async with asyncio.timeout(20):
+            peer = await self._peer(chat_id)
+            full = await self._client(functions.channels.GetFullChannelRequest(peer))
+            shared = not full.full_chat.hidden_prehistory
+            visible_since = None
+            if not shared and start_at is None:
+                visible_since = await self._member_since(peer, before, author_id)
+            lower = max(before - HISTORY_ID_LIMIT, start_at or 1, topic_id or 1,
+                        full.full_chat.available_min_id or 1)
+            entries = []
+            # Bots can request channel messages by ID, but cannot call messages.getHistory.
+            for end in range(before, lower, -HISTORY_BATCH):
+                ids = list(range(end - 1, max(lower, end - HISTORY_BATCH) - 1, -1))
+                batch = await self._client.get_messages(peer, ids=ids)
+                for message in batch:
+                    entry = history_entry(message, topic_id, visible_since)
+                    if entry is not None:
+                        entries.append(entry)
+                if len(entries) >= briefly.MAX_MESSAGES:
+                    break
+        entries.sort(key=lambda entry: entry.id)
+        return GroupHistory(entries[-briefly.MAX_MESSAGES:], shared, visible_since)
+
+    async def _member_since(self, peer, command_id, author_id):
+        if author_id is None:
+            raise RestrictedHistory
+        member = types.InputPeerUserFromMessage(peer, command_id, author_id)
+        try:
+            result = await self._client(functions.channels.GetParticipantRequest(peer, member))
+        except RPCError as error:
+            raise RestrictedHistory from error
+        participant = result.participant
+        if isinstance(participant, types.ChannelParticipantCreator):
+            return None
+        joined_at = getattr(participant, "date", None)
+        if joined_at is None or getattr(participant, "left", False):
+            raise RestrictedHistory
+        return joined_at
+
+
+def history_entry(message, topic_id, visible_since):
+    if not isinstance(message, types.Message) or message.out or getattr(message.sender, "bot", False):
+        return None
+    reply = message.reply_to
+    topic = (reply.reply_to_top_id or reply.reply_to_msg_id) if getattr(reply, "forum_topic", False) else None
+    if topic != topic_id or (visible_since is not None and message.date <= visible_since):
+        return None
+
+    text = (message.message or "").strip()
+    if text.startswith("/"):
+        return None
+    if message.media and not isinstance(message.media, (types.MessageMediaEmpty, types.MessageMediaWebPage)):
+        text = f"[медиа] {text}".rstrip()
+    if not text:
+        return None
+    name = utils.get_display_name(message.sender) if message.sender else ""
+    return briefly.Entry(message.id, topic, message.sender_id, name or "Участник", message.date,
+                         text[:briefly.MAX_TEXT])
