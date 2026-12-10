@@ -30,19 +30,20 @@ from html import escape
 from pathlib import Path
 
 from telegram import BotCommand, Chat, MessageEntity, Update
-from telegram.constants import ChatAction, ChatMemberStatus, ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
+    Application, CallbackQueryHandler, CommandHandler, ContextTypes,
     MessageHandler, filters,
 )
 from telethon.errors import ChannelInvalidError, ChannelPrivateError, ChatAdminRequiredError, RPCError
 
+import briefly
 import goydik
 import joke_admin
 import joke_menu
 from gifs import MAX_SIZE as MAX_GIF_TO_LEARN, STORE as GIFS
-from group_members import GroupPeerUnavailable, IncompleteGroupRoster, SavedGroupRoster, TelegramGroupRoster
+from group_members import GroupPeerUnavailable, IncompleteGroupRoster, TelegramGroupRoster
 from jokes import Identity, store_from_env, username_key
 from links import LinkError, download, is_image, prepare_video
 from tg_gif import convert
@@ -69,6 +70,7 @@ HELP = (
     "А чтобы продолжить разговор, просто ответь на сообщение Гойдика.\n"
     "Остальное в группах — командами:\n"
     "/all или @all — отметить участников группы\n"
+    "/briefly — догнать переписку одним пересказом. Можно ответить на первое пропущенное сообщение\n"
     "/gif — ответь этой командой на картинку, видео или ссылку, или напиши /gif ссылка\n"
     "/goydik вопрос — тоже спросить Гойдика\n"
     "/inc описание — сообщить о проблеме с ботом"
@@ -312,58 +314,26 @@ def describe_message(msg, username):
     return " ".join(parts)
 
 
-def saved_group_roster(context, chat_id):
-    roster = context.chat_data.get("saved_group_roster")
-    if roster is None:
-        roster = SavedGroupRoster(context.bot_data["jokes"], chat_id)
-        context.chat_data["saved_group_roster"] = roster
-    return roster
-
-
-async def record_group_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.chat_member:
-        event = update.chat_member
-        if event.chat.type not in (Chat.GROUP, Chat.SUPERGROUP):
-            return
-        member = event.new_chat_member
-        active = member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR,
-                                   ChatMemberStatus.MEMBER) or getattr(member, "is_member", False)
-        observations = {member.user: active}
-    else:
-        event = update.message
-        observations = {}
-        if event.from_user and not event.sender_chat:
-            observations[event.from_user] = True
-        observations.update(dict.fromkeys(event.new_chat_members, True))
-        if event.left_chat_member:
-            observations[event.left_chat_member] = False
-    members = [(user.id, user.full_name, active) for user, active in observations.items() if not user.is_bot]
-    if members:
-        await saved_group_roster(context, event.chat.id).observe(
-            members, int(event.date.timestamp()), update.update_id,
-        )
-
-
 async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     live_roster = context.bot_data["live_group_roster"]
     if live_roster is None:
-        members = await saved_group_roster(context, msg.chat_id).members()
-    else:
-        try:
-            member_count = await context.bot.get_chat_member_count(msg.chat_id)
-            members = await live_roster.members(msg.chat_id, member_count)
-        except (ChatAdminRequiredError, IncompleteGroupRoster):
-            await msg.reply_text("Telegram не дал полный список участников. Проверь мои права в группе и повтори /all.")
-            return
-        except (GroupPeerUnavailable, ChannelInvalidError, ChannelPrivateError) as error:
-            log.warning("Could not access MTProto group %s (%s)", msg.chat_id, type(error).__name__)
-            await msg.reply_text("Telegram не дал открыть эту группу через MTProto. Проверь, что я в группе, и повтори /all.")
-            return
-        except (OSError, RPCError, TelegramError) as error:
-            log.warning("Could not load group roster for %s (%s)", msg.chat_id, type(error).__name__)
-            await msg.reply_text("Не удалось получить список участников из Telegram. Попробуй /all позже.")
-            return
+        await msg.reply_text("Для /all администратору бота нужно настроить Telegram MTProto.")
+        return
+    try:
+        member_count = await context.bot.get_chat_member_count(msg.chat_id)
+        members = await live_roster.members(msg.chat_id, member_count)
+    except (ChatAdminRequiredError, IncompleteGroupRoster):
+        await msg.reply_text("Telegram не дал полный список участников. Проверь мои права в группе и повтори /all.")
+        return
+    except (GroupPeerUnavailable, ChannelInvalidError, ChannelPrivateError) as error:
+        log.warning("Could not access MTProto group %s (%s)", msg.chat_id, type(error).__name__)
+        await msg.reply_text("Telegram не дал открыть эту группу через MTProto. Проверь, что я в группе, и повтори /all.")
+        return
+    except (OSError, RPCError, TelegramError) as error:
+        log.warning("Could not load group roster for %s (%s)", msg.chat_id, type(error).__name__)
+        await msg.reply_text("Не удалось получить список участников из Telegram. Попробуй /all позже.")
+        return
     if not members:
         await msg.reply_text("Пока некого отметить в этой группе.")
         return
@@ -378,14 +348,25 @@ async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Keep the last messages of a group in memory, so Гойдик knows what's going on.
+    """Keep group conversation context and the messages available to /briefly.
     Needs privacy mode off in @BotFather, otherwise Telegram sends only commands and tags."""
-    msg = update.message
-    if (msg.text or "").startswith("/"):
-        return  # commands are noise for the conversation
-    line = describe_message(msg, context.bot.username)
-    if not line:
-        return  # service messages: someone joined, the title changed...
+    msg = update.effective_message
+    edited = update.edited_message is not None
+    line = "" if (msg.text or "").startswith("/") else describe_message(msg, context.bot.username)
+    history = context.chat_data.get("briefly")
+    if history is None and line and not edited and goydik.enabled():
+        history = context.chat_data["briefly"] = briefly.History()
+    if history is not None:
+        sender = msg.from_user
+        author_id = sender.id if sender and not msg.sender_chat else None
+        author = sender.full_name if sender else "Участник"
+        if msg.sender_chat:
+            author = msg.sender_chat.title or "Участник"
+        history.record(briefly.Entry(
+            msg.message_id, topic_id(msg), author_id, author, msg.date, line[:briefly.MAX_TEXT],
+        ), edited=edited)
+    if edited or not line:
+        return
     who = display_name(msg.from_user)
     replied = msg.reply_to_message
     if replied and replied.from_user:
@@ -393,6 +374,59 @@ async def record_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         target = "Гойдик" if replied.from_user.username == context.bot.username else replied.from_user.full_name
         who = f"{who} → {target}"
     remember(context.chat_data, msg.message_id, who, line)
+
+
+def topic_id(msg):
+    return msg.message_thread_id if msg.is_topic_message else None
+
+
+async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if msg.chat.type == Chat.PRIVATE:
+        await msg.reply_text("Напиши /briefly в группе, где нужна сводка.")
+        return
+    if not goydik.enabled():
+        await msg.reply_text(GOYDIK_ASLEEP)
+        return
+    history = context.chat_data.get("briefly")
+    if history is None:
+        await msg.reply_text("Пока я не успел получить сообщения для пересказа.")
+        return
+
+    topic = topic_id(msg)
+    author_id = msg.from_user.id if msg.from_user and not msg.sender_chat else None
+    key = (topic, author_id)
+    if key in history.in_progress:
+        await msg.reply_text("Твой пересказ ещё готовится.")
+        return
+
+    replied = msg.reply_to_message
+    start_at = replied.message_id if replied and topic_id(replied) == topic else None
+    entries = history.select(topic_id=topic, author_id=author_id, before=msg.message_id,
+                             now=msg.date, start_at=start_at)
+    if not entries:
+        await msg.reply_text("В этом промежутке у меня нет сообщений для пересказа.")
+        return
+
+    history.in_progress.add(key)
+    typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, topic))
+    try:
+        try:
+            summary = await goydik.summarize([(entry.author, entry.text) for entry in entries])
+        except goydik.GoydikError:
+            summary = None
+        except Exception:
+            log.exception("briefly failed")
+            summary = None
+        if summary:
+            await msg.reply_text(f"Кратко по переписке ({len(entries)} сообщ.)\n\n{summary}")
+            if author_id is not None:
+                history.mark_summarized(key, entries[-1].id)
+        else:
+            await msg.reply_text("Не получилось сделать пересказ. Попробуй /briefly позже.")
+    finally:
+        typing.cancel()
+        history.in_progress.discard(key)
 
 
 FILE_TIMEOUT = 30  # seconds for Telegram to hand over a file: the default 5 is often too little
@@ -471,11 +505,11 @@ def recent_lines(chat_data, exclude_id):
     return [f"{m['who']}: {m['text']}" for m in chat_data.get("recent", ()) if m["id"] != exclude_id]
 
 
-async def keep_typing(bot, chat_id):
+async def keep_typing(bot, chat_id, message_thread_id=None):
     """Telegram shows "typing..." for 5 seconds, and Gemini often thinks longer."""
     while True:
         try:
-            await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            await bot.send_chat_action(chat_id, ChatAction.TYPING, message_thread_id=message_thread_id)
         except Exception:
             log.warning("couldn't send typing action", exc_info=True)
         await asyncio.sleep(4)
@@ -719,15 +753,13 @@ async def report_incident(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup(app):
-    store = app.bot_data["jokes"]
-    await asyncio.to_thread(store.initialize)
-    if app.bot_data["live_group_roster"] is None:
-        await asyncio.to_thread(store.initialize_group_members)
+    await asyncio.to_thread(app.bot_data["jokes"].initialize)
     # The menu next to the input field in Telegram
     await app.bot.set_my_commands([
         BotCommand("gif", "Сделать гифку из картинки, видео или ссылки"),
         BotCommand("video", "Прислать видео по ссылке"),
         BotCommand("goydik", "Спросить Гойдика"),
+        BotCommand("briefly", "Кратко пересказать переписку в группе"),
         BotCommand("inc", "Сообщить о проблеме"),
         BotCommand("help", "Что умеет бот"),
     ])
@@ -756,16 +788,15 @@ def build_app(token):
     mention = filters.Entity("mention") | filters.CaptionEntity("mention")
     tag_all_filter = filters.Regex(TAG_ALL) | filters.CaptionRegex(TAG_ALL)
 
-    if app.bot_data["live_group_roster"] is None:
-        app.add_handler(MessageHandler(groups, record_group_members), group=-3)
-        app.add_handler(ChatMemberHandler(record_group_members, ChatMemberHandler.CHAT_MEMBER), group=-3)
     # Group -1 runs before the handlers below and doesn't stop them
-    app.add_handler(MessageHandler(groups, record_group_message), group=-1)
+    edits = filters.UpdateType.EDITED_MESSAGE & filters.ChatType.GROUPS
+    app.add_handler(MessageHandler(groups | edits, record_group_message), group=-1)
 
     app.add_handler(MessageHandler((private | groups) & filters.TEXT, joke_menu.handle_text), group=-2)
     app.add_handler(CallbackQueryHandler(joke_menu.handle_callback, pattern=joke_menu.CALLBACK))
     app.add_handler(CommandHandler(["start", "help"], start, filters=new_msg))
     app.add_handler(CommandHandler("all", tag_all, filters=groups))
+    app.add_handler(CommandHandler("briefly", briefly_command, filters=private | groups))
     app.add_handler(CommandHandler("gif", gif_command, filters=new_msg))
     app.add_handler(CommandHandler("video", video_command, filters=new_msg))
     app.add_handler(CommandHandler(["goydik", "g"], goydik_command, filters=new_msg))
@@ -798,6 +829,7 @@ def main():
     # Python 3.14 no longer creates a loop implicitly, PTB expects one
     asyncio.set_event_loop(asyncio.new_event_loop())
     app = build_app(token)
+    allowed_updates = [kind for kind in Update.ALL_TYPES if kind != Update.CHAT_MEMBER]
 
     webhook_url = os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     if webhook_url:
@@ -808,11 +840,11 @@ def main():
         app.run_webhook(
             listen="0.0.0.0", port=port, url_path=path,
             webhook_url=f"{webhook_url.rstrip('/')}/{path}",
-            allowed_updates=Update.ALL_TYPES,
+            allowed_updates=allowed_updates,
         )
     else:
         log.info("polling mode")
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        app.run_polling(allowed_updates=allowed_updates)
 
 
 if __name__ == "__main__":

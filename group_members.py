@@ -1,4 +1,4 @@
-"""Live Telegram group rosters and the cache for the database fallback."""
+"""Fetch live Telegram group rosters over MTProto."""
 
 import asyncio
 import logging
@@ -37,7 +37,7 @@ class TelegramGroupRoster:
             return None
         if not (api_id.isascii() and api_id.isdecimal() and len(api_id) <= 10
                 and 0 < int(api_id) < 2**31 and api_hash):
-            log.warning("Using saved group rosters because the Telegram API credentials are incomplete or invalid")
+            log.warning("Group mentions are disabled because the Telegram API credentials are incomplete or invalid")
             return None
         return cls(token, int(api_id), api_hash)
 
@@ -60,41 +60,3 @@ class TelegramGroupRoster:
             raise IncompleteGroupRoster
         return [(user.id, utils.get_display_name(user).strip() or str(user.id))
                 for user in users if isinstance(user, types.User) and not user.bot and not user.deleted]
-
-
-class SavedGroupRoster:
-    def __init__(self, store, chat_id):
-        self._store = store
-        self._chat_id = chat_id
-        self._lock = asyncio.Lock()
-        self._members = None
-
-    async def _load(self):
-        if self._members is None:
-            rows = await asyncio.to_thread(self._store.group_member_records, self._chat_id)
-            self._members = {user_id: (name, bool(active), event_time, update_id)
-                             for user_id, name, active, event_time, update_id in rows}
-
-    async def observe(self, members, event_time, update_id):
-        async with self._lock:
-            await self._load()
-            updated = {}
-            changed = []
-            version = (event_time, update_id)
-            for user_id, name, active in members:
-                previous = self._members.get(user_id)
-                if previous is not None and previous[2:] >= version:
-                    continue
-                updated[user_id] = (name, active, *version)
-                if previous is None or previous[:2] != (name, active):
-                    changed.append((user_id, name, active))
-            if changed:
-                await asyncio.to_thread(self._store.record_group_members,
-                                        self._chat_id, changed, event_time, update_id)
-            self._members.update(updated)
-
-    async def members(self):
-        async with self._lock:
-            await self._load()
-            return [(user_id, name) for user_id, (name, active, _, _) in sorted(self._members.items())
-                    if active]
