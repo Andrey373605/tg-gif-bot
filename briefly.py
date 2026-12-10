@@ -36,11 +36,13 @@ class History:
         if len(self.messages) > MAX_MESSAGES:
             del self.messages[min(self.messages)]
 
-    def select(self, *, topic_id, author_id, before, now, start_at=None):
+    def select(self, *, topic_id, author_id, before, now, start_at=None, count=None):
         messages = sorted(
             (entry for entry in self.messages.values() if entry.topic_id == topic_id and entry.id < before),
             key=lambda entry: entry.id,
         )
+        if count is not None:
+            return messages[-count:]
         if start_at is not None:
             return [entry for entry in messages if entry.id >= start_at]
 

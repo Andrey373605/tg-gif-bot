@@ -70,7 +70,7 @@ HELP = (
     "А чтобы продолжить разговор, просто ответь на сообщение Гойдика.\n"
     "Остальное в группах — командами:\n"
     "/all или @all — отметить участников группы\n"
-    "/briefly — догнать переписку одним пересказом. Можно ответить на первое пропущенное сообщение\n"
+    "/briefly — догнать переписку. Можно ответить на первое пропущенное сообщение или написать /briefly 100\n"
     "/gif — ответь этой командой на картинку, видео или ссылку, или напиши /gif ссылка\n"
     "/goydik вопрос — тоже спросить Гойдика\n"
     "/inc описание — сообщить о проблеме с ботом"
@@ -385,6 +385,14 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.chat.type == Chat.PRIVATE:
         await msg.reply_text("Напиши /briefly в группе, где нужна сводка.")
         return
+    count = None
+    if context.args:
+        arg = context.args[0]
+        if len(context.args) == 1 and re.fullmatch(r"[0-9]{1,3}", arg):
+            count = int(arg)
+        if count is None or not 1 <= count <= briefly.MAX_MESSAGES:
+            await msg.reply_text(f"Укажи число от 1 до {briefly.MAX_MESSAGES}, например /briefly 100.")
+            return
     if not goydik.enabled():
         await msg.reply_text(GOYDIK_ASLEEP)
         return
@@ -403,7 +411,7 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     replied = msg.reply_to_message
     start_at = replied.message_id if replied and topic_id(replied) == topic else None
     entries = history.select(topic_id=topic, author_id=author_id, before=msg.message_id,
-                             now=msg.date, start_at=start_at)
+                             now=msg.date, start_at=start_at, count=count)
     if not entries:
         await msg.reply_text("В этом промежутке у меня нет сообщений для пересказа.")
         return
@@ -419,8 +427,12 @@ async def briefly_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("briefly failed")
             summary = None
         if summary:
-            await msg.reply_text(f"Кратко по переписке ({len(entries)} сообщ.)\n\n{summary}")
-            if author_id is not None:
+            if count is not None and len(entries) < count:
+                heading = f"Кратко по переписке ({len(entries)} из {count} запрошенных сообщений)"
+            else:
+                heading = f"Кратко по переписке ({len(entries)} сообщ.)"
+            await msg.reply_text(f"{heading}\n\n{summary}")
+            if author_id is not None and count is None:
                 history.mark_summarized(key, entries[-1].id)
         else:
             await msg.reply_text("Не получилось сделать пересказ. Попробуй /briefly позже.")
