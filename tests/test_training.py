@@ -50,7 +50,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         update = Update.de_json({"update_id": 45, "message_reaction": {
             "chat": {"id": chat, "type": "supergroup"}, "message_id": 72, "date": self.now,
             "user": {"id": 8, "first_name": "Иван", "is_bot": False},
-            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}, None)
+            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "😈"}]}}, None)
         with tracker.delivery():
             reaction = asyncio.create_task(tracker.record(self.store, update))
             await asyncio.sleep(0)
@@ -59,6 +59,9 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
             self.send(72, chat=chat)
         await asyncio.wait_for(reaction, timeout=3)
         self.assertEqual((tracker.matched, tracker.errors), (1, 0))
+        row, = self.archive.rows(rated=True)
+        self.assertEqual((row["reactions"][0]["emojis"], row["score"]), (["😈"], 1))
+        self.assertEqual(reports.overview(1).positive, 1)
         self.assertEqual(reports.reaction_stats(chat), (1, 1, 1, 1))
         self.assertEqual(reports.reaction_stats(-2), (0, 0, 0, 0))
         self.assertTrue(self.store.reaction_counts(chat, 72, [], self.now, 90))

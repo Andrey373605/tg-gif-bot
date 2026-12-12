@@ -19,7 +19,7 @@ def emoji_key(reaction):
 
 
 def reaction_score(emojis):
-    return -1 if emojis & {"👎", "💩"} else int(bool(emojis & {"🤣", "😂", "😁", "🔥", "👍", "❤", "❤️"}))
+    return -1 if emojis & {"👎", "💩"} else int(bool(emojis & {"🤣", "😂", "😁", "🔥", "👍", "❤", "❤️", "😈"}))
 
 
 @dataclass
