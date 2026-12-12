@@ -27,6 +27,22 @@ class TursoError(sqlite3.OperationalError):
     """A Turso database operation failed."""
 
 
+def turso_error(operation, error):
+    # Driver messages may include URLs, credentials or bound data. Only log
+    # a fixed error category, never the exception text supplied by libsql.
+    message = str(error).casefold()
+    labels = (
+        ("timeout", ("timeout", "timed out", "deadline", "expired transaction")),
+        ("busy", ("locked", "sqlite_busy", "database is busy")),
+        ("transaction closed", ("no transaction", "transaction has ended", "transaction is closed")),
+        ("auth", ("unauthorized", "forbidden", "invalid token", "token expired")),
+        ("constraint", ("constraint",)),
+        ("network", ("connection", "dns", "transport", "stream", "socket")),
+    )
+    reason = next((name for name, terms in labels if any(term in message for term in terms)), "unknown")
+    return TursoError(f"Turso {operation} failed ({type(error).__name__}, {reason}).")
+
+
 class TursoConnection:
     def __init__(self, url, token):
         try:
@@ -36,26 +52,26 @@ class TursoConnection:
         try:
             self.db = libsql.connect(database=url, auth_token=token, isolation_level=None)
         except Exception as error:
-            raise TursoError(f"Could not connect to Turso ({type(error).__name__}).") from None
+            raise turso_error("connect", error) from None
 
     def execute(self, sql, parameters=()):
         try:
             return self.db.execute(sql, tuple(parameters))
         except Exception as error:
             operation = sql.split(maxsplit=1)[0].upper()
-            raise TursoError(f"Turso {operation} failed ({type(error).__name__}).") from None
+            raise turso_error(operation, error) from None
 
     def commit(self):
         try:
             self.db.commit()
         except Exception as error:
-            raise TursoError(f"Turso commit failed ({type(error).__name__}).") from None
+            raise turso_error("commit", error) from None
 
     def rollback(self):
         try:
             self.db.rollback()
         except Exception as error:
-            raise TursoError(f"Turso rollback failed ({type(error).__name__}).") from None
+            raise turso_error("rollback", error) from None
 
     def close(self):
         self.db.close()
@@ -119,6 +135,15 @@ class JokeStore:
                 with suppress(sqlite3.Error):
                     db.rollback()
                 raise
+
+    def autocommit_returning(self, sql, parameters):
+        """One atomic DML statement. Drain RETURNING before closing the connection."""
+        with self.connection() as db:
+            cursor = db.execute(sql, parameters)
+            try:
+                return cursor.fetchall()
+            except ValueError as error:
+                raise turso_error("fetch", error) from None
 
     def initialize(self):
         if self.path is not None:

@@ -13,9 +13,10 @@ from goydik.adapters.prompts import Prompts
 from goydik.adapters.state import StateStore
 from goydik.application.chat import ChatService, Question
 from goydik.application.library import GifLibrary
-from goydik.application.ports import GoydikError, Reply
+from goydik.application.ports import GoydikError, Reply, StorageError
 from goydik.domain.conversation import Conversation
 from goydik.domain.dialogue import ReplyPlan, intent_for
+from goydik.domain.gifs import PER_CHAT
 from goydik.domain.jokes import Identity
 from goydik.domain.memory import DAY
 
@@ -86,6 +87,91 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("abort")
             self.assertEqual(state.animations(-1)[0]["about"], "кот смеётся")
 
+    async def test_animation_writes_do_not_require_remote_commit(self):
+        statements = []
+
+        class Remote(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                statements.append(sql.strip().split()[0])
+                return super().execute(sql, params)
+
+            def commit(self):
+                raise ValueError("transaction timed out")
+
+        driver = Mock()
+        driver.connect.side_effect = lambda **kwargs: Remote(self.db.path, isolation_level=None)
+        with patch.dict("sys.modules", libsql=driver):
+            remote = JokeStore(None, seed=None, turso_url="libsql://mock", turso_token="test")
+            state = StateStore(remote)
+            state.save_animation(-1, dict(id="first", uid="a", about=""))
+            lib = GifLibrary(state)
+            self.model.describe_gif.return_value = "котик"
+            await lib.describe(self.model, -1, "first", "a", 0, "video/mp4", "",
+                               AsyncMock(return_value=b"data"), existing=True)
+            self.assertEqual(statements, ["INSERT", "SELECT", "UPDATE"])
+            self.assertEqual(StateStore(remote).animations(-1)[0]["about"], "котик")
+            self.assertFalse(state.undescribed_animations())
+            with self.assertRaises(StorageError) as failure:
+                with remote.connection(write=True):
+                    pass
+            self.assertIn("timeout", str(failure.exception.__cause__))
+
+    async def test_retry_after_lost_response_preserves_remote_edits(self):
+        lib = self.service.library
+        await lib.save(-1, "first", "a", 10, "video/mp4")
+        download = AsyncMock(return_value=b"gif")
+        self.model.describe_gif.return_value = "из модели"
+        fill = self.state.fill_animation
+        attempts = []
+
+        def lost_response(chat, uid, about):
+            attempts.append(about)
+            result = fill(chat, uid, about)
+            if len(attempts) == 1:
+                self.state.save_animation(chat, dict(id="fresh", uid=uid, about="вручную"))
+                raise StorageError("lost response")
+            return result
+
+        with patch.object(self.state, "fill_animation", side_effect=lost_response), \
+                patch("goydik.application.library.WRITE_RETRY_DELAYS", (0, 0, 0)):
+            result = await lib.describe(self.model, -1, "first", "a", 10, "video/mp4", "", download)
+        self.assertEqual(attempts, ["из модели", "из модели"])
+        self.assertEqual(result, "вручную")
+        self.assertEqual(lib.gifs.find(-1, "a")["id"], "fresh")
+        self.assertEqual(self.state.animations(-1)[0]["about"], "вручную")
+        self.model.describe_gif.assert_awaited_once()
+        download.assert_awaited_once()
+
+    async def test_failed_writes_reuse_generated_description_until_stored(self):
+        lib = self.service.library
+        await lib.save(-1, "first", "a", 10, "video/mp4")
+        download = AsyncMock(return_value=b"gif")
+        self.model.describe_gif.return_value = "котик"
+
+        async def describe():
+            return await lib.describe(self.model, -1, "first", "a", 10, "video/mp4", "", download, existing=True)
+
+        with patch.object(self.state, "fill_animation", side_effect=StorageError("outage")) as save, \
+                patch("goydik.application.library.WRITE_RETRY_DELAYS", (0, 0, 0)), \
+                self.assertLogs("goydik.application.library", "WARNING"):
+            self.assertEqual(await describe(), "котик")
+            self.assertEqual(save.call_count, 3)
+        self.assertEqual(self.state.animations(-1)[0]["about"], "")
+        self.assertEqual(await describe(), "котик")
+        self.assertFalse(lib.pending)
+        self.assertEqual(self.state.animations(-1)[0]["about"], "котик")
+        self.model.describe_gif.assert_awaited_once()
+        download.assert_awaited_once()
+
+    def test_animation_limit_is_atomic_and_scoped_even_on_timestamp_ties(self):
+        self.state.save_animation(-2, dict(id="file", uid="0", about="other"))
+        for i in range(PER_CHAT + 1):
+            self.state.save_animation(-1, dict(id="file", uid=str(i), about=""))
+        self.assertIsNone(self.state.fill_animation(-1, "0", "removed"))
+        self.assertEqual(len(self.state.undescribed_animations(limit=PER_CHAT + 5)), PER_CHAT)
+        self.assertEqual(self.state.animations(-1)[-1]["uid"], str(PER_CHAT))
+        self.assertEqual(self.state.animations(-2)[0]["about"], "other")
+
     async def test_simultaneous_descriptions_and_manual_edits(self):
         library = self.service.library
         download = AsyncMock(return_value=b"gif")
@@ -103,7 +189,8 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             return "автоматическое"
         self.model.describe_gif.side_effect = edited
         self.assertEqual(await describe("b"), "ручное описание")
-        self.assertEqual(self.state.animations(-1)[0]["id"], "new")
+        saved = {g["uid"]: g for g in self.state.animations(-1)}
+        self.assertEqual((saved["b"]["id"], saved["b"]["about"]), ("new", "ручное описание"))
 
     def test_done_keeps_unrelated_facts(self):
         item = self.state.add_fact(-1, 1, "интерес", "музыка")

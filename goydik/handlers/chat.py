@@ -96,6 +96,9 @@ class ChatHandlers:
             if not hint and not gif["about"]:
                 await self.learn(context.bot, target, gif)
                 gif = self.service.gifs.find(target, anim.file_unique_id)
+            if not gif:
+                await msg.reply_text("Гифка уже удалена из коллекции.")
+                return
             await msg.reply_text("В коллекции — " + (gif["about"] or "без описания. Добавь его через /gif_save текст"))
         except StorageError:
             await msg.reply_text("Не получилось сохранить гифку. Попробуй позже.")

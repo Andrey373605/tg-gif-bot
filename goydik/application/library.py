@@ -1,6 +1,7 @@
 """Lazy, chat-scoped GIF library. Only identifiers and descriptions survive restart."""
 import asyncio
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
@@ -8,6 +9,8 @@ from goydik.application.ports import StateRepository, StorageError
 from goydik.domain.gifs import GifStore, MAX_SIZE
 
 log = logging.getLogger(__name__)
+WRITE_RETRY_DELAYS = (0, 0.5, 2)
+PENDING_LIMIT = 64
 
 
 @dataclass
@@ -16,6 +19,7 @@ class GifLibrary:
     gifs: GifStore = field(default_factory=GifStore)
     locks: WeakValueDictionary = field(default_factory=WeakValueDictionary)
     descriptions: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
+    pending: OrderedDict[tuple[int, str], str] = field(default_factory=OrderedDict)
 
     def lock_for(self, *key):
         return self.locks.setdefault(key, asyncio.Lock())
@@ -32,18 +36,60 @@ class GifLibrary:
         async with self.lock_for("write", chat):
             await self._save(chat, file_id, uid, size, mime, about)
 
+    def _remember(self, chat, gif):
+        if gif["about"]:
+            self.pending.pop((chat, gif["uid"]), None)
+        self.gifs.add(chat, gif["id"], gif["uid"], gif["about"], gif["size"], gif["mime"])
+
     async def _save(self, chat, file_id, uid, size, mime, about):
         old = self.gifs.find(chat, uid)
-        about = about or (old and old["about"]) or ""
-        if old and old["id"] == file_id and old["about"] == about:
+        if old and old["id"] == file_id and (not about or old["about"] == about):
             return
         gif = dict(id=file_id, uid=uid, about=about[:300], size=size, mime=mime)
         if self.store:
-            await asyncio.to_thread(self.store.save_animation, chat, gif)
-        self.gifs.add(chat, file_id, uid, about[:300], size, mime)
+            gif = await asyncio.to_thread(self.store.save_animation, chat, gif)
+        elif old and not about:
+            gif["about"] = old["about"]
+        self._remember(chat, gif)
+
+    async def _persist_description(self, chat, gif, was_stored):
+        uid = gif["uid"]
+        for attempt, delay in enumerate(WRITE_RETRY_DELAYS, 1):
+            if delay:
+                await asyncio.sleep(delay)
+            async with self.lock_for("write", chat):
+                current = self.gifs.find(chat, uid)
+                if current and current["about"]:
+                    return current["about"]
+                if was_stored and not current:
+                    return gif["about"]
+                try:
+                    if not self.store:
+                        saved = {**(current or gif), "about": gif["about"]}
+                    elif current:
+                        saved = await asyncio.to_thread(self.store.fill_animation, chat, uid, gif["about"])
+                    else:
+                        saved = await asyncio.to_thread(self.store.save_animation, chat, gif, generated=True)
+                except StorageError:
+                    if attempt < len(WRITE_RETRY_DELAYS):
+                        log.info("Retrying GIF description write after attempt %s", attempt)
+                        continue
+                    self.pending[chat, uid] = gif["about"]
+                    self.pending.move_to_end((chat, uid))
+                    if len(self.pending) > PENDING_LIMIT:
+                        self.pending.popitem(last=False)
+                    log.warning("GIF description cached for later persistence after %s attempts", attempt, exc_info=True)
+                    return gif["about"]
+                if saved is None:
+                    self.gifs.remove(chat, uid)
+                    self.pending.pop((chat, uid), None)
+                    return gif["about"]
+                self._remember(chat, saved)
+                return saved["about"]
 
     async def discard(self, chat, uid):
         async with self.lock_for("write", chat):
+            self.pending.pop((chat, uid), None)
             self.gifs.remove(chat, uid)
             if self.store:
                 try:
@@ -61,29 +107,21 @@ class GifLibrary:
                 file_id, size, mime = gif["id"], gif["size"] or 0, gif["mime"] or "video/mp4"
             if gif and gif["about"]:
                 if gif["id"] != file_id:
-                    await self.save(chat, file_id, uid, size, mime, gif["about"])
+                    await self.save(chat, file_id, uid, size, mime)
+                    gif = self.gifs.find(chat, uid) or gif
                 return gif["about"]
             if size > MAX_SIZE:
                 return None
-            async with self.descriptions:
-                data = await download(file_id)
-                if len(data) > MAX_SIZE:
-                    return None
-                if data.startswith((b"GIF87a", b"GIF89a")):
-                    mime = "image/gif"
-                elif data[4:8] == b"ftyp":
-                    mime = "video/mp4"
-                about = await model.describe_gif(data, mime, hint)
-            async with self.lock_for("write", chat):
-                # Respect a manual description or newer file ID supplied during inference.
-                current = self.gifs.find(chat, uid)
-                if current and current["about"]:
-                    return current["about"]
-                if gif and not current:
-                    return about
-                try:
-                    await self._save(chat, current["id"] if current else file_id, uid, size, mime, about)
-                except StorageError:
-                    # Use the description for this reply. Leave the cache unchanged so the next use retries.
-                    log.warning("Could not persist GIF description", exc_info=True)
-            return about
+            about = self.pending.get((chat, uid))
+            if not about:
+                async with self.descriptions:
+                    data = await download(file_id)
+                    if len(data) > MAX_SIZE:
+                        return None
+                    if data.startswith((b"GIF87a", b"GIF89a")):
+                        mime = "image/gif"
+                    elif data[4:8] == b"ftyp":
+                        mime = "video/mp4"
+                    about = await model.describe_gif(data, mime, hint)
+            candidate = dict(id=file_id, uid=uid, about=about[:300], size=size, mime=mime)
+            return await self._persist_description(chat, candidate, gif is not None)

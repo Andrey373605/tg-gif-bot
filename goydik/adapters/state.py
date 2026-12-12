@@ -5,11 +5,13 @@ from dataclasses import asdict
 
 from goydik.adapters import training
 from goydik.adapters.analytics import DELIVERY_FIELDS, install_analytics
+from goydik.application.ports import StorageError
 from goydik.domain.dialogue import Style
 from goydik.domain.feedback import FEEDBACK_LIMIT, ReplyFeedback
 from goydik.domain.gifs import MAX_SIZE, PER_CHAT
 from goydik.domain.memory import DAY, KINDS, Fact, Meme, Recall, change_style, short
 
+ANIMATION_FIELDS = ("id", "uid", "about", "size", "mime")
 DELIVERY_SQL = ", ".join(f"{key} {spec}" for key, spec in DELIVERY_FIELDS.items())
 
 SCHEMA = (
@@ -29,6 +31,13 @@ SCHEMA = (
         chat INTEGER, uid TEXT, file_id TEXT NOT NULL, about TEXT NOT NULL, size INTEGER,
         mime TEXT, updated INTEGER NOT NULL, PRIMARY KEY(chat, uid))""",
     "CREATE INDEX IF NOT EXISTS gifs_recent ON animations(chat, updated DESC)",
+    f"""CREATE TRIGGER IF NOT EXISTS limit_chat_animations AFTER INSERT ON animations
+        BEGIN
+            DELETE FROM animations WHERE rowid IN (
+                SELECT rowid FROM animations WHERE chat=NEW.chat
+                ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET {PER_CHAT}
+            );
+        END""",
     "CREATE INDEX IF NOT EXISTS gifs_missing_description ON animations(chat,uid) WHERE about=''",
     """CREATE TABLE IF NOT EXISTS media_cache (
         chat INTEGER, kind TEXT, uid TEXT, file_id TEXT NOT NULL, about TEXT NOT NULL, updated INTEGER NOT NULL,
@@ -69,6 +78,7 @@ def install(db):
 class StateStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
+        self.autocommit_returning = database.autocommit_returning
         self.clock = clock
 
     def groups(self):
@@ -229,26 +239,41 @@ class StateStore:
             rows = db.execute(f"""SELECT chat,file_id,uid,about,size,mime FROM animations
                 WHERE about='' AND (size IS NULL OR size<=?) {cursor}
                 ORDER BY chat,uid LIMIT ?""", params).fetchall()
-        return [(chat, dict(zip(("id", "uid", "about", "size", "mime"), values))) for chat, *values in rows]
+        return [(chat, dict(zip(ANIMATION_FIELDS, values))) for chat, *values in rows]
 
     def animations(self, chat):
         with self.connection() as db:
             rows = db.execute("""
-                SELECT file_id,uid,about,size,mime FROM animations WHERE chat=? ORDER BY updated DESC LIMIT ?
+                SELECT file_id,uid,about,size,mime FROM animations WHERE chat=? ORDER BY updated DESC,rowid DESC LIMIT ?
             """, (chat, PER_CHAT)).fetchall()
-        return [dict(zip(("id", "uid", "about", "size", "mime"), row)) for row in reversed(rows)]
+        return [dict(zip(ANIMATION_FIELDS, row)) for row in reversed(rows)]
 
-    def save_animation(self, chat, gif):
-        with self.connection(write=True) as db:
-            db.execute("""
-                INSERT INTO animations VALUES (?,?,?,?,?,?,?) ON CONFLICT(chat,uid)
-                DO UPDATE SET file_id=excluded.file_id, updated=excluded.updated, size=excluded.size, mime=excluded.mime,
-                  about=CASE WHEN excluded.about='' THEN animations.about ELSE excluded.about END
-            """, (chat, gif["uid"], gif["id"], gif["about"][:300], gif.get("size"), gif.get("mime"),
-                  int(self.clock() * 1000000)))
-            db.execute("""DELETE FROM animations WHERE chat=? AND uid IN (
-                SELECT uid FROM animations WHERE chat=? ORDER BY updated DESC LIMIT -1 OFFSET ?)""",
-                       (chat, chat, PER_CHAT))
+    def save_animation(self, chat, gif, *, generated=False):
+        # The insert trigger enforces the limit in the same statement. No remote
+        # transaction spans requests, even for an entirely new animation.
+        update = ("about=CASE WHEN animations.about='' THEN excluded.about ELSE animations.about END"
+                  if generated else """
+                    file_id=excluded.file_id, updated=excluded.updated, size=excluded.size, mime=excluded.mime,
+                    about=CASE WHEN excluded.about='' THEN animations.about ELSE excluded.about END""")
+        rows = self.autocommit_returning(f"""
+            INSERT INTO animations(chat,uid,file_id,about,size,mime,updated) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(chat,uid) DO UPDATE SET {update}
+            RETURNING file_id,uid,about,size,mime
+        """, (chat, gif["uid"], gif["id"], gif["about"][:300], gif.get("size"), gif.get("mime"),
+              int(self.clock() * 1000000)))
+        if not rows:
+            raise StorageError("Animation write returned no row")
+        return dict(zip(ANIMATION_FIELDS, rows[0]))
+
+    def fill_animation(self, chat, uid, about):
+        # A concurrent admin edit, file_id refresh or deletion wins, including
+        # when the previous attempt committed but the client lost its response.
+        rows = self.autocommit_returning("""
+            UPDATE animations SET about=CASE WHEN about='' THEN ? ELSE about END,
+                updated=CASE WHEN about='' THEN ? ELSE updated END
+            WHERE chat=? AND uid=? RETURNING file_id,uid,about,size,mime
+        """, (about[:300], int(self.clock() * 1000000), chat, uid))
+        return dict(zip(ANIMATION_FIELDS, rows[0])) if rows else None
 
     def remove_animation(self, chat, uid):
         with self.connection(write=True) as db:
