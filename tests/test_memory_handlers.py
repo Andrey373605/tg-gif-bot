@@ -13,7 +13,10 @@ from telegram.request import HTTPXRequest
 import bot
 from goydik.adapters.database import JokeStore
 from goydik.adapters.state import StateStore
+from goydik.application.chat import ChatService
+from goydik.application.library import GifLibrary
 from goydik.application.ports import Reply
+from goydik.domain.gifs import MAX_SIZE
 from goydik.domain.conversation import Conversation
 from goydik.handlers.chat import ChatHandlers
 from goydik.handlers.memory import MemoryHandlers
@@ -93,6 +96,34 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.facts(-1, 1))
         await self.click(1)
         self.assertEqual(self.store.facts(-1, 1)[0].kind, "событие")
+
+    async def test_backfill_updates_multiple_chats_and_skips_failed_or_existing_rows(self):
+        for chat, uid, about, size in [
+            (-2, "gone", "", 0), (-2, "old", "", 0), (-1, "old", "", 25),
+            (-1, "manual", "ручное описание", 25), (-1, "large", "", MAX_SIZE + 1),
+        ]:
+            self.store.save_animation(chat, dict(id=uid, uid=uid, about=about, size=size, mime="video/mp4"))
+
+        async def download(bot, file_id):
+            if file_id == "gone":
+                raise BadRequest("wrong file identifier")
+            return b"fake"
+
+        model = AsyncMock()
+        model.describe_gif.return_value = "кот смеётся"
+        service = ChatService(model, self.db, self.store, GifLibrary(self.store))
+        handler = ChatHandlers(service, None, self.handler)
+        original = self.store.undescribed_animations
+        with patch.object(self.store, "undescribed_animations", side_effect=lambda after: original(after, limit=1)), \
+                patch("goydik.handlers.chat.download_file", side_effect=download), \
+                patch("goydik.handlers.chat.BACKFILL_SPACING", 0):
+            await handler.backfill_once(None)
+        self.assertEqual(model.describe_gif.await_count, 2)
+        restarted = StateStore(self.db)
+        self.assertEqual({g["uid"]: g["about"] for g in restarted.animations(-2)},
+                         {"gone": "", "old": "кот смеётся"})
+        self.assertEqual({g["uid"]: g["about"] for g in restarted.animations(-1)},
+                         {"old": "кот смеётся", "manual": "ручное описание", "large": ""})
 
     async def test_expired_file_falls_back_to_another_allowed_gif(self):
         handler = ChatHandlers(AsyncMock(), None, self.handler)

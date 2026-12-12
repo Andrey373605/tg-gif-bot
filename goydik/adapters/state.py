@@ -7,7 +7,7 @@ from goydik.adapters import training
 from goydik.adapters.analytics import DELIVERY_FIELDS, install_analytics
 from goydik.domain.dialogue import Style
 from goydik.domain.feedback import FEEDBACK_LIMIT
-from goydik.domain.gifs import PER_CHAT
+from goydik.domain.gifs import MAX_SIZE, PER_CHAT
 from goydik.domain.memory import DAY, KINDS, Fact, Meme, Recall, change_style, short
 
 DELIVERY_SQL = ", ".join(f"{key} {spec}" for key, spec in DELIVERY_FIELDS.items())
@@ -29,6 +29,7 @@ SCHEMA = (
         chat INTEGER, uid TEXT, file_id TEXT NOT NULL, about TEXT NOT NULL, size INTEGER,
         mime TEXT, updated INTEGER NOT NULL, PRIMARY KEY(chat, uid))""",
     "CREATE INDEX IF NOT EXISTS gifs_recent ON animations(chat, updated DESC)",
+    "CREATE INDEX IF NOT EXISTS gifs_missing_description ON animations(chat,uid) WHERE about=''",
     """CREATE TABLE IF NOT EXISTS media_cache (
         chat INTEGER, kind TEXT, uid TEXT, file_id TEXT NOT NULL, about TEXT NOT NULL, updated INTEGER NOT NULL,
         PRIMARY KEY(chat, kind, uid))""",
@@ -207,6 +208,15 @@ class StateStore:
         with self.connection(write=True) as db:
             db.execute(
                 "DELETE FROM media_cache WHERE chat=? AND kind=? AND uid=?", (chat, kind, uid))
+
+    def undescribed_animations(self, after=None, limit=20):
+        cursor = "AND (chat,uid)>(?,?)" if after is not None else ""
+        params = (MAX_SIZE, *(after or ()), limit)
+        with self.connection() as db:
+            rows = db.execute(f"""SELECT chat,file_id,uid,about,size,mime FROM animations
+                WHERE about='' AND (size IS NULL OR size<=?) {cursor}
+                ORDER BY chat,uid LIMIT ?""", params).fetchall()
+        return [(chat, dict(zip(("id", "uid", "about", "size", "mime"), values))) for chat, *values in rows]
 
     def animations(self, chat):
         with self.connection() as db:

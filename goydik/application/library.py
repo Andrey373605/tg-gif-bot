@@ -51,10 +51,14 @@ class GifLibrary:
                 except StorageError:
                     log.warning("Could not evict expired GIF")
 
-    async def describe(self, model, chat, file_id, uid, size, mime, hint, download):
+    async def describe(self, model, chat, file_id, uid, size, mime, hint, download, *, existing=False):
         await self.load(chat)
         async with self.lock_for("describe", chat, uid):
             gif = self.gifs.find(chat, uid)
+            if existing:
+                if not gif:
+                    return None
+                file_id, size, mime = gif["id"], gif["size"] or 0, gif["mime"] or "video/mp4"
             if gif and gif["about"]:
                 if gif["id"] != file_id:
                     await self.save(chat, file_id, uid, size, mime, gif["about"])

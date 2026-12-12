@@ -51,14 +51,27 @@ def build_app(token, *, env=None):
     index = MediaIndex(state)
     chat = ChatService(model, store, state, GifLibrary(state), index) if model else None
     summaries = SummaryService(model, groups) if model else None
+    chat_handlers = ChatHandlers(chat, basic, MemoryHandlers(state, index))
+    gif_backfill = None
 
     async def startup(app):
+        nonlocal gif_backfill
         await asyncio.to_thread(store.initialize)
         if model is not None:
             await metrics.restore()
         await set_commands(app)
+        if chat is not None:
+            gif_backfill = asyncio.create_task(chat_handlers.backfill(app.bot), name="gif-description-backfill")
+
+    async def stop_backfill(app):
+        nonlocal gif_backfill
+        if gif_backfill is not None:
+            gif_backfill.cancel()
+            await asyncio.gather(gif_backfill, return_exceptions=True)
+            gif_backfill = None
 
     async def shutdown(app):
+        await stop_backfill(app)
         try:
             if groups is not None:
                 await groups.close()
@@ -67,13 +80,13 @@ def build_app(token, *, env=None):
                 await model.close()
 
     app = (
-        Application.builder().token(token).post_init(startup).post_shutdown(shutdown)
+        Application.builder().token(token).post_init(startup).post_stop(stop_backfill).post_shutdown(shutdown)
         .context_types(ContextTypes(chat_data=ChatState)).concurrent_updates(4).build()
     )
     register(app, basic=basic, admin=admin, media=MediaHandlers(MediaService(media), index),
              reports=AnalyticsHandlers(admin, reports, metrics, model),
              exports=ExportHandlers(admin, TrainingStore(store)),
-             group=GroupHandlers(groups, summaries), chat=ChatHandlers(chat, basic, MemoryHandlers(state, index)))
+             group=GroupHandlers(groups, summaries), chat=chat_handlers)
     return app
 
 

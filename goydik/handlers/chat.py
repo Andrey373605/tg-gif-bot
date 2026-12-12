@@ -21,6 +21,9 @@ log = logging.getLogger(__name__)
 FILE_TIMEOUT = 30  # seconds for Telegram to hand over a file: the default 5 is often too little
 PHOTO_MAX_SIDE = 1280  # a bigger size only takes longer to download and describe
 GOYDIK_USAGE = "спроси чё-нибудь, бро: /goydik как дела\nили ответь /goydik на сообщение 🍺"
+BACKFILL_DELAY = 5
+BACKFILL_INTERVAL = 6 * 3600
+BACKFILL_SPACING = 2
 CALLED_EMPTY = "(тебя просто позвали, ничего не написав)"
 
 
@@ -91,14 +94,35 @@ class ChatHandlers:
         except StorageError:
             await msg.reply_text("Не получилось сохранить гифку. Попробуй позже.")
 
-    async def learn(self, bot, chat, gif):
+    async def backfill_once(self, bot):
+        store = self.service.library.store
+        if store is None:
+            return
+        after = None
+        while batch := await asyncio.to_thread(store.undescribed_animations, after):
+            for chat, gif in batch:
+                await self.learn(bot, chat, gif, existing=True)
+                after = (chat, gif["uid"])
+                await asyncio.sleep(BACKFILL_SPACING)
+
+    async def backfill(self, bot):
+        await asyncio.sleep(BACKFILL_DELAY)
+        while True:
+            try:
+                await self.backfill_once(bot)
+            except StorageError:
+                log.warning("Could not read GIF backlog", exc_info=True)
+            await asyncio.sleep(BACKFILL_INTERVAL)
+
+    async def learn(self, bot, chat, gif, *, existing=False):
         try:
             await self.service.describe_gif(
                 chat, gif["id"], gif["uid"], gif.get("size") or 0, gif.get("mime") or "video/mp4",
-                "", lambda file_id: download_file(bot, file_id),
+                "", lambda file_id: download_file(bot, file_id), existing=existing,
             )
         except (StorageError, GoydikError, TelegramError) as error:
-            log.warning("GIF description deferred (%s)", type(error).__name__, exc_info=isinstance(error, StorageError))
+            log.warning("GIF description deferred in chat %s (%s)", chat, type(error).__name__,
+                        exc_info=isinstance(error, StorageError))
 
     async def send_gif(self, msg, reply):
         gif = reply.gif

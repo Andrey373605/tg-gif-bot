@@ -180,8 +180,9 @@ class ChatService:
         except StorageError:
             log.warning("Could not save response metadata", exc_info=True)
 
-    async def describe_gif(self, chat_id, file_id, uid, size, mime_type, hint, download):
-        return await self.library.describe(self.model, chat_id, file_id, uid, size, mime_type, hint, download)
+    async def describe_gif(self, chat_id, file_id, uid, size, mime_type, hint, download, *, existing=False):
+        return await self.library.describe(self.model, chat_id, file_id, uid, size, mime_type, hint, download,
+                                           existing=existing)
 
     async def describe_photo(self, chat_id, file_id, uid, hint, download):
         # A caption is already in the current message. Keep it out of persistent metadata.
