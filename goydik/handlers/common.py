@@ -42,7 +42,7 @@ ADMIN_HELP = (
     "/memory — мои записи · /remember — добавить · /forget — удалить · /done — закрыть обещание\n"
     "/forgetme — удалить мои записи и настройки\n"
     "/jokes — приколы · /stats — аналитика · /models — задержки · /learning — обучение\n"
-    "/export_learning — выгрузка CSV или JSONL"
+    "/export_learning — выгрузка CSV или JSONL · /reaction_status — проверить получение реакций"
 )
 GOYDIK_ASLEEP = "Гойдик сейчас спит 😴 (не настроен ключ Gemini)"
 INC_USAGE = (

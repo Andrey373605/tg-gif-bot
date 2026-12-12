@@ -79,6 +79,7 @@ class Recall:
     memes: list[Meme] = field(default_factory=list)
     fingerprints: set[str] = field(default_factory=set)
     feedback: Feedback = field(default_factory=Feedback)
+    learned: list[dict] = field(default_factory=list)
 
     def relevant(self, text):
         keys = words(text)

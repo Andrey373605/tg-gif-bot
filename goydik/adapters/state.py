@@ -53,6 +53,11 @@ SCHEMA = (
 def install(db):
     for sql in (*SCHEMA, *training.SCHEMA):
         db.execute(sql)
+    # Keep the existing public view name pointing at the current export schema.
+    view = db.execute("SELECT sql FROM sqlite_schema WHERE type='view' AND name='learning_data'").fetchone()
+    if not view or "learning_data_v2" not in view[0]:
+        db.execute("DROP VIEW IF EXISTS learning_data")
+        db.execute("CREATE VIEW learning_data AS SELECT * FROM learning_data_v2")
     install_analytics(db)
     db.execute("DELETE FROM media_cache WHERE updated<?", (int(time.time()) - 30 * DAY,))
     db.execute("DELETE FROM memories WHERE expires>0 AND expires<=?", (int(time.time()),))
@@ -168,11 +173,13 @@ class StateStore:
                 UNION ALL SELECT 'idea',fingerprint,NULL,NULL,NULL,NULL,NULL,NULL FROM (
                     SELECT fingerprint FROM deliveries WHERE chat=? AND created>? AND fingerprint!=''
                     ORDER BY created DESC LIMIT 40)
+                UNION ALL SELECT 'learned',notes,NULL,NULL,NULL,NULL,NULL,NULL FROM (
+                    SELECT notes FROM learned_batches WHERE chat=? ORDER BY id DESC LIMIT 12)
                 UNION ALL SELECT 'rating',d.intent,d.action,d.tone,d.gif_uid,sum(v.score),NULL,NULL FROM (
                     SELECT chat,message,intent,action,tone,gif_uid FROM deliveries WHERE chat=? AND created>=?
                     AND action IN ('reply','gif','sticker') ORDER BY created DESC,message DESC LIMIT ?) d
                     JOIN votes v ON v.chat=d.chat AND v.message=d.message GROUP BY d.chat,d.message
-            """, (chat, owner, chat, owner, now, chat, chat, now - 7 * DAY,
+            """, (chat, owner, chat, owner, now, chat, chat, now - 7 * DAY, chat,
                   chat, now - 30 * DAY, FEEDBACK_LIMIT)).fetchall()
         result = Recall()
         for kind, *data in rows:
@@ -182,6 +189,8 @@ class StateStore:
                 result.facts.append(Fact(*data[:5]))
             elif kind == "meme":
                 result.memes.append(Meme(*data))
+            elif kind == "learned":
+                result.learned.extend(json.loads(data[0]))
             elif kind == "rating":
                 result.feedback.add(*data[:5])
             else:
@@ -266,6 +275,14 @@ class StateStore:
                            (now, chat, meme))
             db.execute("DELETE FROM deliveries WHERE created<?", (now - 30 * DAY,))
 
+    def reaction_counts(self, chat, message, counts, changed, seq):
+        with self.connection() as db:
+            if not db.execute("SELECT 1 FROM learning_examples WHERE chat=? AND message=?",
+                              (chat, message)).fetchone():
+                return False
+        with self.connection(write=True) as db:
+            return training.save_counts(db, chat, message, counts, changed, seq)
+
     def vote(self, chat, message, actor, score, *, emojis=None, changed=None, seq=0):
         if message <= 0:
             return
@@ -276,7 +293,7 @@ class StateStore:
                        EXISTS(SELECT 1 FROM learning_examples WHERE chat=? AND message=?)
             """, (chat, message, now - 30 * DAY, chat, message)).fetchone()
         if not (live or archived):
-            return
+            return False
         with self.connection(write=True) as db:
             if archived:
                 if emojis is None:
@@ -284,12 +301,12 @@ class StateStore:
                 if not training.save_reaction(db, chat, message, actor, score, emojis, changed or now, seq):
                     return
             if not live:
-                return
+                return archived
             row = db.execute("""SELECT d.joke,d.meme,coalesce(v.score,0) FROM deliveries d LEFT JOIN votes v
                 ON d.chat=v.chat AND d.message=v.message AND v.actor=? WHERE d.chat=? AND d.message=?""",
                              (actor, chat, message)).fetchone()
             if not row or row[2] == score:
-                return
+                return archived or bool(row)
             joke, meme, old = row
             if score:
                 db.execute("INSERT OR REPLACE INTO votes VALUES (?,?,?,?)", (chat, message, actor, score))
@@ -302,3 +319,4 @@ class StateStore:
             if meme:
                 db.execute("UPDATE lore SET popularity=popularity+? WHERE chat=? AND id=?",
                            (score - old, chat, meme))
+            return True

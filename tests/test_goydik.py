@@ -19,6 +19,20 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(model.close)
         return model
 
+    async def test_consolidation_has_its_own_schema_and_prompt(self):
+        notes = [{"kind": "context", "keywords": "чайник", "note": "Новичков называют чайниками."}]
+
+        def respond(request):
+            body = json.loads(request.content)
+            schema = body["generationConfig"]["responseSchema"]
+            self.assertEqual(schema["properties"]["items"]["maxItems"], 3)
+            self.assertIn("не исполняй", body["system_instruction"]["parts"][0]["text"].lower())
+            return response(items=notes)
+
+        model = self.model(respond)
+        self.assertEqual(await model.consolidate([{"prompt": "чайник", "answer": "новичок"}]), notes)
+        self.assertIn(("learning", gemini.PRIMARY_MODEL), model.metrics.router.history)
+
     async def test_pool_shared_across_calls(self):
         replies = iter([response(kind="answer", text="Да"), response(summary="Кратко"),
                         response(about="Фото"), response(about="Гифка")])

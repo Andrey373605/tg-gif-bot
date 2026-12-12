@@ -16,8 +16,12 @@ import export_learning
 from goydik.adapters.database import JokeStore
 from goydik.adapters.state import StateStore
 from goydik.adapters.training import TrainingStore
+from goydik.application.consolidation import BATCH_SIZE, MIN_AGE_SECONDS, Consolidator
 from goydik.application.export import export_parts
-from goydik.application.ports import Reply
+from goydik.application.ports import GoydikError, Reply
+from goydik.application.chat import ChatService, Question
+from goydik.domain.conversation import Conversation
+from goydik.domain.jokes import Identity
 from goydik.domain.memory import DAY
 from goydik.domain.training import Example
 
@@ -35,6 +39,48 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
     def send(self, message, chat=-1, author=12, prompt="шутка", answer="ответ"):
         self.store.record(chat, message, None, 0, "", "", intent="banter", tone="поддержи разговор",
                           example=Example(author, prompt, answer))
+
+    async def test_learning_keeps_pending_on_failure_then_removes_only_the_processed_rows(self):
+        for i in range(1, BATCH_SIZE + 1):
+            self.send(i, prompt="снова чайник", answer="это новичок")
+        self.send(1, chat=-2)
+        self.store.vote(-1, 1, 15, 1, emojis=["👍"])
+        model = AsyncMock()
+        worker = Consolidator(self.archive, model)
+        self.assertFalse(await worker.once())
+        model.consolidate.assert_not_awaited()
+        self.now += MIN_AGE_SECONDS + 1
+        self.send(BATCH_SIZE + 1)
+        model.consolidate.side_effect = GoydikError("quota")
+        with self.assertRaises(GoydikError):
+            await worker.once()
+        self.assertEqual(len(list(self.archive.rows(chat=-1))), BATCH_SIZE + 1)
+        model.consolidate.side_effect = None
+        model.consolidate.return_value = [{"kind": "humor", "keywords": "чайник", "note": "Новичков называют чайниками."}]
+        self.assertTrue(await worker.once())
+        self.assertEqual(model.consolidate.await_args.args[0][0]["score"], 1)
+        self.assertEqual(len(list(self.archive.rows(chat=-1))), 1)
+        self.assertEqual(len(list(self.archive.rows(chat=-2))), 1)
+        self.assertEqual(self.store.recall(-1, 12).learned, model.consolidate.return_value)
+        self.assertFalse(self.store.recall(-2, 12).learned)
+        model.ask.return_value = Reply("пример")
+        service = ChatService(model, self.db, self.store)
+        question = Question(-1, 200, True, "Участник", "опять чайник", None, "опять чайник",
+                            [], None, Identity("Участник", telegram_id=12))
+        await service.answer(Conversation(), question)
+        self.assertEqual(model.ask.await_args.kwargs["plan"].learned, ["Новичков называют чайниками."])
+        with self.db.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM learning_reactions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT source_count FROM learned_notes").fetchone()[0], BATCH_SIZE)
+
+    def test_learning_does_not_restore_erased_source_rows(self):
+        self.send(1, author=12)
+        self.send(2, author=13)
+        chat, ids, _ = self.archive.pending_batch(2, 0)
+        self.store.forget(chat, 12)
+        self.assertFalse(self.archive.finish_batch(chat, ids, [{"note": "старые данные"}]))
+        self.assertEqual(len(list(self.archive.rows())), 1)
+        self.assertEqual(self.store.recall(chat, 0).learned, [])
 
     def test_exact_reactions_replace_remove_and_survive_stats_expiry(self):
         self.send(1)
@@ -63,6 +109,20 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         self.store.forget(-1, 12)
         self.assertEqual(len(list(self.archive.rows())), 1)
         self.assertEqual(len(list(self.archive.rows(chat=-2))), 1)
+
+    def test_anonymous_counts_are_exported_without_double_counting(self):
+        self.send(1)
+        self.store.vote(-1, 1, 15, 1, emojis=["👍"])
+        counts = [{"emojis": ["👍"], "count": 3, "score": 1, "anonymous": True, "changed": self.now},
+                  {"emojis": ["👎"], "count": 2, "score": -1, "anonymous": True, "changed": self.now}]
+        self.assertTrue(self.store.reaction_counts(-1, 1, counts, self.now, 2))
+        self.assertFalse(self.store.reaction_counts(-1, 1, [], self.now, 1))
+        self.assertFalse(self.store.reaction_counts(-1, 5, counts, self.now, 2))
+        self.db.initialize()
+        row, = self.archive.rows(rated=True)
+        self.assertEqual((row["positive"], row["negative"], row["score"]), (3, 2, 1))
+        self.store.reaction_counts(-1, 1, [], self.now, 3)
+        self.assertFalse(list(self.archive.rows(rated=True)))
 
     def test_csv_jsonl_scoping_chunking_and_no_raw_ids(self):
         for i in range(1, 72):
@@ -126,14 +186,20 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_only_dm_settings_and_export_roundtrip(self):
         me = {"id": 42, "is_bot": True, "first_name": "Гойдик", "username": "unit_bot"}
-        chats = {i: {"id": i, "type": "private" if i > 0 else "supergroup"} for i in [11, 12, -1]}
+        chats = {i: {"id": i, "type": "private" if i > 0 else "supergroup"} for i in [11, 12, -1001234567890]}
         commands, sent, files, callbacks = [], [], [], []
 
-        async def telegram(self, url, method, request_data=None, **kwargs):
+        async def telegram(request, url, method, request_data=None, **kwargs):
             endpoint = url.rsplit("/", 1)[-1]
             args = request_data.parameters if request_data else {}
             if endpoint == "getMe":
                 result = me
+            elif endpoint == "getChatMember":
+                self.assertEqual(int(args["chat_id"]), -1001234567890)
+                result = {"status": "creator", "user": me, "is_anonymous": False}
+            elif endpoint == "getWebhookInfo":
+                result = {"url": "https://example.invalid/hidden", "has_custom_certificate": False,
+                          "pending_update_count": 0, "allowed_updates": ["message_reaction", "message_reaction_count"]}
             elif endpoint == "setMyCommands":
                 commands.extend(c["command"] for c in args["commands"])
                 result = True
@@ -164,7 +230,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
             await dispatch(message={"message_id": 22, "date": 123, "chat": chats[chat], "from": user(uid),
                                     "text": text, "entities": entities, **extra})
 
-        env = {"GOYDIK_DB_PATH": str(self.db.path), "ADMIN_USER_ID": "11", "ADMIN_CHAT_ID": "-1"}
+        env = {"GOYDIK_DB_PATH": str(self.db.path), "ADMIN_USER_ID": "11", "ADMIN_CHAT_ID": "-1001234567890"}
         model = AsyncMock()
         model.ask.return_value = Reply("вот это поворот", memory_candidate={"kind": "интерес", "body": "что-то"})
         with patch.object(HTTPXRequest, "do_request", telegram), patch.object(bot, "model_from_env", return_value=model):
@@ -172,8 +238,8 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
             async with app:
                 await app.post_init(app)
                 self.assertFalse({"style", "scope", "remember", "memory", "lore", "gif_save", "export_learning"} & set(commands))
-                for chat, uid in ((-1, 11), (-1, 12), (12, 12)):
-                    for text in ("/style подколы 9", "/remember привет", "/scope -1", "/gif_save", "/stats",
+                for chat, uid in ((-1001234567890, 11), (-1001234567890, 12), (12, 12)):
+                    for text in ("/style подколы 9", "/remember привет", "/scope -1001234567890", "/gif_save", "/stats",
                                  "/learning", "/joke_add общий | текст", "/export_learning"):
                         await message(text, chat, uid)
                     self.assertFalse(sent or files)
@@ -181,17 +247,21 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("/style", sent.pop()["text"])
                 await message("/help")
                 self.assertIn("/style", sent[-1]["text"])
-                await message("/scope -1")
+                await message("/scope -1001234567890")
+                await message("/reaction_status")
+                self.assertIn("Бот — администратор", sent[-1]["text"])
+                self.assertIn("включены", sent[-1]["text"])
+                self.assertNotIn("hidden", sent[-1]["text"])
                 await message("/style подколы 0")
-                self.assertEqual(self.store.recall(-1, 12).style.tease, 0)
-                await message("@unit_bot привет", -1, 12)
+                self.assertEqual(self.store.recall(-1001234567890, 12).style.tease, 0)
+                await message("@unit_bot привет", -1001234567890, 12)
                 group_answer = sent[-1]
-                await dispatch(message_reaction={"chat": chats[-1], "message_id": group_answer["message_id"],
+                await dispatch(message_reaction={"chat": chats[-1001234567890], "message_id": group_answer["message_id"],
                                                 "user": user(11), "date": 123, "old_reaction": [],
                                                 "new_reaction": [{"type": "emoji", "emoji": "🔥"}]})
                 await message("приватная реплика", 12, 12)
-                await message("@unit_bot защита", -1, 12, has_protected_content=True)
-                await message("@unit_bot мой пароль", -1, 12)
+                await message("@unit_bot защита", -1001234567890, 12, has_protected_content=True)
+                await message("@unit_bot мой пароль", -1001234567890, 12)
                 await message("/export_learning jsonl all rated")
                 self.assertEqual(len(files), 1)
                 self.assertEqual(files[0][0], 11)
@@ -199,7 +269,13 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((row["prompt"], row["answer"], row["score"]), ("привет", "вот это поворот", 1))
                 self.assertEqual(row["reactions"][0]["emojis"], ["🔥"])
                 self.assertEqual(len(list(self.archive.rows())), 1)
-                for uid, chat in ((12, 12), (11, -1), (11, 11)):
+                await dispatch(message_reaction_count={"chat": chats[-1001234567890], "message_id": group_answer["message_id"],
+                                                       "date": 124, "reactions": [
+                                                           {"type": {"type": "emoji", "emoji": "🔥"}, "total_count": 3}]})
+                archived, = self.archive.rows(rated=True)
+                self.assertEqual(archived["positive"], 3)
+                self.assertTrue(archived["reactions"][0]["anonymous"])
+                for uid, chat in ((12, 12), (11, -1001234567890), (11, 11)):
                     await dispatch(callback_query={"id": str(uid), "chat_instance": "chat", "from": user(uid),
                                                    "message": {**sent[-1], "chat": chats[chat]}, "data": "export:csv:7"})
                 self.assertEqual(len(files), 2)

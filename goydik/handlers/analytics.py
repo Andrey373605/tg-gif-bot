@@ -1,9 +1,12 @@
 """Read-only Telegram reports. Authorize every command and every callback."""
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.constants import ChatMemberStatus
+from telegram.error import TelegramError
 
 from goydik.application.metrics import ModelMetrics
 from goydik.application.ports import ModelInfo, Reports, StorageError
@@ -11,11 +14,13 @@ from goydik.domain.routing import TASKS
 from goydik.handlers.joke_admin import JokeAdmin
 from goydik.handlers.joke_menu import render
 
+log = logging.getLogger(__name__)
+
 COMMANDS = {"stats": "overview", "models": "models", "model_stats": "models",
             "top_jokes": "jokes", "gif_stats": "gifs", "learning": "learning"}
 PAGES = {"overview": "Обзор", "models": "Модели", "learning": "Обучение", "jokes": "Приколы", "gifs": "Гифки"}
-TASK_NAMES = {"all": "Все", "reply": "Диалоги", "summary": "Сводки", "gif": "GIF", "photo": "Фото"}
-CALLBACK = re.compile(r"^stats:(overview|models|learning|jokes|gifs):(1|7|30):(all|reply|summary|gif|photo)$")
+TASK_NAMES = {"all": "Все", "reply": "Диалоги", "summary": "Сводки", "gif": "GIF", "photo": "Фото", "learning": "Обучение"}
+CALLBACK = re.compile(r"^stats:(overview|models|learning|jokes|gifs):(1|7|30):(all|reply|summary|gif|photo|learning)$")
 ACTIONS = {"reply": "Текст", "gif": "Гифки", "sticker": "Стикеры", "reaction": "Реакции",
            "silence": "Промолчал", "error": "Ошибки"}
 INTENTS = {"banter": "болтовня", "technical": "технические вопросы", "question": "вопросы",
@@ -23,7 +28,7 @@ INTENTS = {"banter": "болтовня", "technical": "технические в
            "clarify": "уточнения", "laugh": "смех", "tease": "подколы", "story": "байки",
            "gif": "просьбы о гифке", "sticker": "просьбы о стикере", "bait": "ловушки"}
 USAGE = ("Период в днях — 1, 7 или 30. Например /stats 7, /top_jokes 30, /gif_stats 7, /learning 30.\n"
-         "Для моделей — /models 7 reply. Задачи — all, reply, summary, gif, photo.")
+         "Для моделей — /models 7 reply. Задачи — all, reply, summary, gif, photo, learning.")
 
 
 def keyboard(page, days, task):
@@ -136,6 +141,30 @@ class AnalyticsHandlers:
                 lines += ["Текст прикола можно открыть через /joke_show номер."]
             lines += ranked(await asyncio.to_thread(self.reports.rankings, days, page), "#")
         return "\n".join(lines)[:3900], keyboard(page, days, task)
+
+    async def reaction_status(self, update, context):
+        if not await self.admin.can_manage(update, context):
+            return
+        msg = update.effective_message
+        chat = context.user_data.get("target_chat")
+        if not chat:
+            await msg.reply_text("Сначала выбери группу через /scope.")
+            return
+        try:
+            member = await context.bot.get_chat_member(chat, context.bot.id)
+            webhook = await context.bot.get_webhook_info()
+        except TelegramError as error:
+            log.warning("Reaction diagnostics failed (%s)", type(error).__name__)
+            await msg.reply_text("Telegram не дал проверить права бота или настройки webhook для этой группы.")
+            return
+        is_admin = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+        enabled = {Update.MESSAGE_REACTION, Update.MESSAGE_REACTION_COUNT} <= set(webhook.allowed_updates or ())
+        lines = [f"Группа {chat}", f"Бот — {'администратор' if is_admin else 'без прав администратора'}"]
+        if webhook.url:
+            lines.append("События реакций в webhook — " + ("включены" if enabled else "не подтверждены"))
+        else:
+            lines.append("Webhook отсутствует. При polling настройки подписки задаются при запуске.")
+        await msg.reply_text("\n".join(lines))
 
     async def command(self, update, context):
         if not await self.admin.can_manage(update, context):

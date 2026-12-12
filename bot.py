@@ -14,6 +14,7 @@ from goydik.adapters.state import StateStore
 from goydik.adapters.training import TrainingStore
 from goydik.application.cache import MediaIndex
 from goydik.application.chat import ChatService
+from goydik.application.consolidation import Consolidator
 from goydik.application.library import GifLibrary
 from goydik.application.media import MediaService
 from goydik.application.metrics import ModelMetrics
@@ -52,26 +53,26 @@ def build_app(token, *, env=None):
     chat = ChatService(model, store, state, GifLibrary(state), index) if model else None
     summaries = SummaryService(model, groups) if model else None
     chat_handlers = ChatHandlers(chat, basic, MemoryHandlers(state, index))
-    gif_backfill = None
+    training_store = TrainingStore(store)
+    background = []
 
     async def startup(app):
-        nonlocal gif_backfill
         await asyncio.to_thread(store.initialize)
         if model is not None:
             await metrics.restore()
         await set_commands(app)
         if chat is not None:
-            gif_backfill = asyncio.create_task(chat_handlers.backfill(app.bot), name="gif-description-backfill")
+            background.append(asyncio.create_task(chat_handlers.backfill(app.bot), name="gif-description-backfill"))
+            background.append(asyncio.create_task(Consolidator(training_store, model).run(), name="learning-consolidation"))
 
-    async def stop_backfill(app):
-        nonlocal gif_backfill
-        if gif_backfill is not None:
-            gif_backfill.cancel()
-            await asyncio.gather(gif_backfill, return_exceptions=True)
-            gif_backfill = None
+    async def stop_workers(app):
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
+        background.clear()
 
     async def shutdown(app):
-        await stop_backfill(app)
+        await stop_workers(app)
         try:
             if groups is not None:
                 await groups.close()
@@ -80,12 +81,12 @@ def build_app(token, *, env=None):
                 await model.close()
 
     app = (
-        Application.builder().token(token).post_init(startup).post_stop(stop_backfill).post_shutdown(shutdown)
+        Application.builder().token(token).post_init(startup).post_stop(stop_workers).post_shutdown(shutdown)
         .context_types(ContextTypes(chat_data=ChatState)).concurrent_updates(4).build()
     )
     register(app, basic=basic, admin=admin, media=MediaHandlers(MediaService(media), index),
              reports=AnalyticsHandlers(admin, reports, metrics, model),
-             exports=ExportHandlers(admin, TrainingStore(store)),
+             exports=ExportHandlers(admin, training_store),
              group=GroupHandlers(groups, summaries), chat=chat_handlers)
     return app
 

@@ -12,6 +12,7 @@ from goydik.domain.conversation import Conversation, fresh_gifs, question_line
 from goydik.domain.dialogue import PROTECTED, ReplyPlan, gif_rank, intent_for, recurring_phrase, similar, words
 from goydik.domain.memory import SENSITIVE, Recall, allowed_candidate
 from goydik.domain.jokes import Identity
+from goydik.domain.training import matching_notes
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +119,8 @@ class ChatService:
             intent=intent, target_id=target, style=style, stickers=stickers, feedback=recall.feedback,
             joke_ids=context.joke_ids if use_jokes else (),
             memories=recall.relevant(q.text) if intent not in {"serious", "technical"} else [],
+            learned=[line for line in matching_notes(recall.learned, q.text, humor=use_jokes)
+                     if not style.blocked(line)] if q.in_group and not safe else [],
             lore={} if safe else recall.vocabulary(q.text, int(time.time())),
             previous=list(memory.ideas.get(q.topic, ())), group=q.in_group, prefer_gif=prefer,
             suggest=can_suggest and target == sender_id and style.suggestions and (not safe or intent == "support"),

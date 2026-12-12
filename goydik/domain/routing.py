@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 WINDOW = 40
 HORIZON = 7 * 86400
-TASKS = ("reply", "summary", "gif", "photo")
+TASKS = ("reply", "summary", "gif", "photo", "learning")
 
 
 class Attempt(NamedTuple):

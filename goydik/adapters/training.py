@@ -12,16 +12,31 @@ SCHEMA = (
         joke INTEGER, meme INTEGER, elapsed_ms INTEGER, UNIQUE(chat,message))""",
     "CREATE INDEX IF NOT EXISTS learning_author ON learning_examples(chat,author)",
     "CREATE INDEX IF NOT EXISTS learning_created ON learning_examples(created)",
+    "CREATE INDEX IF NOT EXISTS learning_by_chat ON learning_examples(chat,id)",
+    """CREATE TABLE IF NOT EXISTS learned_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, created INTEGER NOT NULL,
+        source_count INTEGER NOT NULL, notes TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS learned_by_chat ON learned_batches(chat,id DESC)",
+    """CREATE VIEW IF NOT EXISTS learned_notes AS
+        SELECT b.id AS batch_id,b.chat,b.created,b.source_count,
+               json_extract(n.value,'$.kind') AS kind,json_extract(n.value,'$.keywords') AS keywords,
+               json_extract(n.value,'$.note') AS note FROM learned_batches b,json_each(b.notes) n""",
     """CREATE TABLE IF NOT EXISTS learning_reactions (
         chat INTEGER, message INTEGER, actor INTEGER, emojis TEXT NOT NULL, score INTEGER NOT NULL,
         changed INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(chat,message,actor),
         FOREIGN KEY(chat,message) REFERENCES learning_examples(chat,message) ON DELETE CASCADE)""",
     "CREATE INDEX IF NOT EXISTS learning_actor ON learning_reactions(chat,actor)",
-    """CREATE VIEW IF NOT EXISTS learning_data AS
+    """CREATE TABLE IF NOT EXISTS learning_reaction_counts (
+        chat INTEGER, message INTEGER, items TEXT NOT NULL, changed INTEGER NOT NULL, seq INTEGER NOT NULL,
+        PRIMARY KEY(chat,message), FOREIGN KEY(chat,message) REFERENCES learning_examples(chat,message)
+        ON DELETE CASCADE)""",
+    """CREATE VIEW IF NOT EXISTS learning_data_v2 AS
         SELECT e.id, e.created, e.prompt, e.answer, e.media, e.action, e.intent, e.tone,
                e.joke, e.meme, e.elapsed_ms,
+               coalesce((SELECT a.items FROM learning_reaction_counts a
+                         WHERE a.chat=e.chat AND a.message=e.message),
                (SELECT json_group_array(json_object('emojis',json(r.emojis),'score',r.score,'changed',r.changed))
-                FROM learning_reactions r WHERE r.chat=e.chat AND r.message=e.message AND r.emojis!='[]') AS reactions
+                FROM learning_reactions r WHERE r.chat=e.chat AND r.message=e.message AND r.emojis!='[]')) AS reactions
         FROM learning_examples e""",
 )
 
@@ -47,10 +62,56 @@ def save_reaction(db, chat, message, actor, score, emojis, changed, seq):
           chat, message)).fetchall()
 
 
+def save_counts(db, chat, message, counts, changed, seq):
+    return bool(db.execute("""
+        INSERT INTO learning_reaction_counts(chat,message,items,changed,seq)
+        SELECT ?,?,?,?,? WHERE EXISTS (
+            SELECT 1 FROM learning_examples WHERE chat=? AND message=?)
+        ON CONFLICT(chat,message) DO UPDATE SET items=excluded.items,changed=excluded.changed,seq=excluded.seq
+        WHERE (excluded.changed,excluded.seq)>=(changed,seq) RETURNING message
+    """, (chat,message,json.dumps(counts, ensure_ascii=False),changed,seq,chat,message)).fetchall())
+
+
 class TrainingStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
         self.clock = clock
+
+    def pending_batch(self, size, min_age):
+        cutoff = int(self.clock()) - min_age
+        with self.connection() as db:
+            rows = db.execute("""
+                WITH candidate AS (
+                    SELECT chat FROM learning_examples WHERE created<=? GROUP BY chat HAVING count(*)>=?
+                    ORDER BY min(id) LIMIT 1
+                )
+                SELECT v.id,e.chat,v.prompt,v.answer,v.media,v.action,v.reactions
+                FROM learning_examples e JOIN candidate c ON e.chat=c.chat JOIN learning_data_v2 v ON v.id=e.id
+                WHERE e.created<=? ORDER BY e.id LIMIT ?
+            """, (cutoff, size, cutoff, size)).fetchall()
+        if not rows:
+            return None
+        turns = []
+        for _, _, prompt, answer, media, action, reactions in rows:
+            score = sum(r["score"] * r.get("count", 1) for r in json.loads(reactions or "[]"))
+            turns.append(dict(prompt=prompt[:700], answer=answer[:700], media=media[:300], action=action, score=score))
+        return rows[0][1], [row[0] for row in rows], turns
+
+    def finish_batch(self, chat, ids, notes):
+        placeholders = ",".join("?" for _ in ids)
+        with self.connection(write=True) as db:
+            retained = db.execute(f"SELECT count(*) FROM learning_examples WHERE chat=? AND id IN ({placeholders})",
+                                  (chat, *ids)).fetchone()[0]
+            if retained != len(ids):
+                return False
+            db.execute(f"DELETE FROM learning_examples WHERE chat=? AND id IN ({placeholders})", (chat, *ids))
+            if notes:
+                db.execute("INSERT INTO learned_batches(chat,created,source_count,notes) VALUES (?,?,?,?)",
+                           (chat, int(self.clock()), len(ids), json.dumps(notes, ensure_ascii=False)))
+                db.execute("""DELETE FROM learned_batches WHERE chat=? AND id IN (
+                    SELECT id FROM learned_batches WHERE chat=? ORDER BY id DESC LIMIT -1 OFFSET 12)""",
+                           (chat, chat))
+            return True
 
     def rows(self, days=0, rated=False, chat=None):
         since = int(self.clock()) - days * DAY if days else 0
@@ -63,7 +124,7 @@ class TrainingStore:
             params = (after, upper, since, chat) if chat is not None else (after, upper, since)
             with self.connection() as db:
                 cursor = db.execute(f"""SELECT v.* FROM learning_examples e
-                    JOIN learning_data v ON v.id=e.id WHERE e.id>? AND e.id<=? AND e.created>=?
+                    JOIN learning_data_v2 v ON v.id=e.id WHERE e.id>? AND e.id<=? AND e.created>=?
                     {condition} ORDER BY e.id LIMIT 64""", params)
                 names = [col[0] for col in cursor.description]
                 batch = cursor.fetchall()
@@ -76,8 +137,8 @@ class TrainingStore:
                 if rated and not reactions:
                     continue
                 row["reactions"] = reactions
-                row["positive"] = sum(r["score"] > 0 for r in reactions)
-                row["negative"] = sum(r["score"] < 0 for r in reactions)
-                row["neutral"] = len(reactions) - row["positive"] - row["negative"]
+                row["positive"] = sum(r.get("count", 1) for r in reactions if r["score"] > 0)
+                row["negative"] = sum(r.get("count", 1) for r in reactions if r["score"] < 0)
+                row["neutral"] = sum(r.get("count", 1) for r in reactions if r["score"] == 0)
                 row["score"] = row["positive"] - row["negative"]
                 yield row

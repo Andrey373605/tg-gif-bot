@@ -26,6 +26,14 @@ RETRY_STATUSES = {429, 500, 502, 503, 504}
 RECENT_OWN = 4  # Гойдик's last answers quoted back to him as "already used"
 MAX_REPLY = 4000  # Telegram limit is 4096
 
+LEARNING_SCHEMA = {"type": "OBJECT", "required": ["items"], "properties": {
+    "items": {"type": "ARRAY", "maxItems": 3, "items": {
+        "type": "OBJECT", "required": ["kind", "keywords", "note"], "properties": {
+            "kind": {"type": "STRING", "enum": ["humor", "context"]},
+            "keywords": {"type": "STRING"}, "note": {"type": "STRING"},
+        },
+    }},
+}}
 DESCRIBE_SCHEMA = {"type": "OBJECT", "properties": {"about": {"type": "STRING"}}, "required": ["about"]}
 SUMMARY_SCHEMA = {"type": "OBJECT", "properties": {"summary": {"type": "STRING"}}, "required": ["summary"]}
 BLOCKED = "не-не, про это я даже бухой говорить не буду 🙅"
@@ -85,6 +93,11 @@ class Gemini:
         transcript = [{"author": author, "text": text} for author, text in messages]
         body = request_body(self.prompts.parts["summary"], json.dumps(transcript, ensure_ascii=False), SUMMARY_SCHEMA, temperature=0.2)
         return await self.generate(body, parse_summary, task="summary")
+
+    async def consolidate(self, turns):
+        body = request_body(self.prompts.parts["learn"], json.dumps(turns, ensure_ascii=False),
+                            LEARNING_SCHEMA, temperature=0.2)
+        return await self.generate(body, parse_learning, task="learning")
 
     async def describe_gif(self, data, mime_type, hint=""):
         """A short description of a GIF (its video bytes) for picking it as a reaction later.
@@ -209,6 +222,13 @@ class Gemini:
         answer = parse(data)
         log.info("answered by %s in %.1fs", model, time.monotonic() - started)
         return answer
+
+
+def parse_learning(data):
+    items = json_reply(data).get("items")
+    if not isinstance(items, list):
+        raise TryNext(BROKEN)
+    return items
 
 
 def parse_summary(data):
