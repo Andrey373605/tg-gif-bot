@@ -59,7 +59,32 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(remote.get(36)["body"], "прежний прикол")
             self.assertEqual(state.recall(-1, 1).facts[0].body, "музыка")
             self.assertEqual(state.animations(-1)[0]["about"], "шок")
-            libsql.connect.assert_called_with(database="libsql://mock", auth_token="test")
+            libsql.connect.assert_called_with(database="libsql://mock", auth_token="test", isolation_level=None)
+
+    def test_remote_transaction_uses_driver_commit(self):
+        class Remote:
+            def __init__(self, path):
+                self.connection = sqlite3.connect(path, isolation_level=None)
+
+            def execute(self, sql, params):
+                if sql in {"COMMIT", "ROLLBACK"}:
+                    raise ValueError("transaction control must use driver methods")
+                return self.connection.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+        libsql = Mock()
+        libsql.connect.side_effect = lambda **kwargs: Remote(self.db.path)
+        with patch.dict("sys.modules", libsql=libsql):
+            remote = JokeStore(None, seed=None, turso_url="libsql://mock", turso_token="test")
+            state = StateStore(remote)
+            state.save_animation(-1, dict(id="file", uid="unique", about="кот смеётся"))
+            with self.assertRaises(RuntimeError):
+                with remote.connection(write=True) as db:
+                    db.execute("DELETE FROM animations")
+                    raise RuntimeError("abort")
+            self.assertEqual(state.animations(-1)[0]["about"], "кот смеётся")
 
     async def test_simultaneous_descriptions_and_manual_edits(self):
         library = self.service.library

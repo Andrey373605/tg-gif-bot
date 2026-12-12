@@ -34,7 +34,7 @@ class TursoConnection:
         except ImportError:
             raise TursoError("Install the project's libsql dependency to use Turso.") from None
         try:
-            self.db = libsql.connect(database=url, auth_token=token)
+            self.db = libsql.connect(database=url, auth_token=token, isolation_level=None)
         except Exception as error:
             raise TursoError(f"Could not connect to Turso ({type(error).__name__}).") from None
 
@@ -42,7 +42,20 @@ class TursoConnection:
         try:
             return self.db.execute(sql, tuple(parameters))
         except Exception as error:
-            raise TursoError(f"Turso query failed ({type(error).__name__}).") from None
+            operation = sql.split(maxsplit=1)[0].upper()
+            raise TursoError(f"Turso {operation} failed ({type(error).__name__}).") from None
+
+    def commit(self):
+        try:
+            self.db.commit()
+        except Exception as error:
+            raise TursoError(f"Turso commit failed ({type(error).__name__}).") from None
+
+    def rollback(self):
+        try:
+            self.db.rollback()
+        except Exception as error:
+            raise TursoError(f"Turso rollback failed ({type(error).__name__}).") from None
 
     def close(self):
         self.db.close()
@@ -87,7 +100,7 @@ class JokeStore:
             with self._connection(write=write) as db:
                 yield db
         except sqlite3.Error as error:
-            raise StorageError("Joke database operation failed") from error
+            raise StorageError("Database operation failed") from error
 
     @contextmanager
     def _connection(self, *, write):
@@ -101,10 +114,10 @@ class JokeStore:
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
-                db.execute("COMMIT")
+                db.commit()
             except BaseException:
                 with suppress(sqlite3.Error):
-                    db.execute("ROLLBACK")
+                    db.rollback()
                 raise
 
     def initialize(self):

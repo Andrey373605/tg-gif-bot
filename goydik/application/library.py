@@ -62,7 +62,14 @@ class GifLibrary:
             if size > MAX_SIZE:
                 return None
             async with self.descriptions:
-                about = await model.describe_gif(await download(file_id), mime, hint)
+                data = await download(file_id)
+                if len(data) > MAX_SIZE:
+                    return None
+                if data.startswith((b"GIF87a", b"GIF89a")):
+                    mime = "image/gif"
+                elif data[4:8] == b"ftyp":
+                    mime = "video/mp4"
+                about = await model.describe_gif(data, mime, hint)
             async with self.lock_for("write", chat):
                 # Respect a manual description or newer file ID supplied during inference.
                 current = self.gifs.find(chat, uid)
@@ -70,5 +77,9 @@ class GifLibrary:
                     return current["about"]
                 if gif and not current:
                     return about
-                await self._save(chat, current["id"] if current else file_id, uid, size, mime, about)
+                try:
+                    await self._save(chat, current["id"] if current else file_id, uid, size, mime, about)
+                except StorageError:
+                    # Use the description for this reply. Leave the cache unchanged so the next use retries.
+                    log.warning("Could not persist GIF description", exc_info=True)
             return about

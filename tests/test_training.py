@@ -96,7 +96,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
             with patch("sys.argv", ["export_learning.py", "--rated", "--format", "jsonl", "--output", str(output)]):
                 export_learning.main()
             self.assertEqual(json.loads(output.read_text("utf8"))["reactions"][0]["emojis"], ["🔥"])
-            driver.connect.assert_called_with(database="libsql://test", auth_token="mock")
+            driver.connect.assert_called_with(database="libsql://test", auth_token="mock", isolation_level=None)
 
     async def test_admin_group_changes_stay_in_scope_until_confirmation(self):
         from types import SimpleNamespace as NS

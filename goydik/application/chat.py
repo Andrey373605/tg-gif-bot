@@ -178,7 +178,7 @@ class ChatService:
                 elapsed_ms=elapsed_ms, retried=reply.retried, example=example,
             )
         except StorageError:
-            log.warning("Could not save response metadata")
+            log.warning("Could not save response metadata", exc_info=True)
 
     async def describe_gif(self, chat_id, file_id, uid, size, mime_type, hint, download):
         return await self.library.describe(self.model, chat_id, file_id, uid, size, mime_type, hint, download)

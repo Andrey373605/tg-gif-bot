@@ -65,7 +65,7 @@ class RoutingTests(WithDatabase):
             self.assertEqual(reports.overview(7).positive, 1)
             self.assertEqual(StateStore(remote).cached(-1, "photo", "uid")[:2], ("photoID", "описание"))
             self.assertEqual(StateStore(remote).cached(-1, "converted", "source")[0], "sent")
-            local.connect.assert_called_with(database="libsql://mock", auth_token="test")
+            local.connect.assert_called_with(database="libsql://mock", auth_token="test", isolation_level=None)
 
     async def test_persistent_fast_fallback_for_each_operation(self):
         data = [self.sample("slow", 1, ms=12000), self.sample("fast", 2),

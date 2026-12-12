@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from telegram import Chat, Update
 from telegram.error import BadRequest, TelegramError
@@ -34,6 +34,7 @@ class ChatHandlers:
     service: ChatService | None
     basic: BasicHandlers
     settings: MemoryHandlers
+    pending_descriptions: set[tuple[int, str]] = field(default_factory=set)
 
     async def observe_animation(self, update, context):
         msg = update.message
@@ -44,7 +45,25 @@ class ChatHandlers:
             await self.service.library.save(msg.chat_id, anim.file_id, anim.file_unique_id,
                                             anim.file_size or 0, anim.mime_type or "video/mp4")
         except StorageError:
-            log.warning("Could not save an incoming animation")
+            log.warning("Could not save an incoming animation", exc_info=True)
+        if anim.file_size and anim.file_size <= MAX_SIZE:
+            gif = self.service.gifs.find(msg.chat_id, anim.file_unique_id)
+            if gif:
+                self.schedule_description(context, msg.chat_id, gif)
+
+    def schedule_description(self, context, chat, gif):
+        key = chat, gif["uid"]
+        if gif["about"] or key in self.pending_descriptions or len(self.pending_descriptions) >= 4:
+            return
+        self.pending_descriptions.add(key)
+
+        async def run():
+            try:
+                await self.learn(context.bot, chat, gif)
+            finally:
+                self.pending_descriptions.discard(key)
+
+        context.application.create_task(run())
 
     async def save_gif(self, update, context):
         msg = update.message
@@ -78,8 +97,8 @@ class ChatHandlers:
                 chat, gif["id"], gif["uid"], gif.get("size") or 0, gif.get("mime") or "video/mp4",
                 "", lambda file_id: download_file(bot, file_id),
             )
-        except Exception:
-            log.warning("GIF description deferred after error")
+        except (StorageError, GoydikError, TelegramError) as error:
+            log.warning("GIF description deferred (%s)", type(error).__name__, exc_info=isinstance(error, StorageError))
 
     async def send_gif(self, msg, reply):
         gif = reply.gif
@@ -194,7 +213,7 @@ class ChatHandlers:
                     reply = reply._replace(text="", gif=selected)
                 said = f"[гифка: {selected['about']}] {reply.text}".strip()
                 if not selected["about"] and (selected.get("size") or 0) <= MAX_SIZE:
-                    context.application.create_task(self.learn(context.bot, msg.chat_id, selected))
+                    self.schedule_description(context, msg.chat_id, selected)
         if not sent:
             said = reply.text or ("Не получилось отправить гифку. Кинь другую в чат." if reply.gif else "понял")
             sent = await msg.reply_text(said)
