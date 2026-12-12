@@ -1,8 +1,43 @@
 """Small, reversible adjustments from ratings on distinct delivered messages."""
+import re
 from dataclasses import dataclass, field
 
 MIN_RATED = 3
 FEEDBACK_LIMIT = 500
+
+
+@dataclass(frozen=True)
+class ReplyFeedback:
+    kind: str
+    score: int
+
+
+# Match the entire reply. Quoted praise, questions, irony markers and longer
+# comments are too ambiguous to infer a vote without more context.
+_LAUGH = re.compile(r"(?:[ах]*х[ао]+х[ахо]*|[ah]*ha+h[ah]*|(?:ха[ -]+){1,5}ха|ору+|ржу+|угараю)")
+_PHRASES = {
+    "praise": {"разъебал", "разъеб", "хорош", "хорошо сказано", "гениально", "красава", "красавчик",
+               "смешно", "очень смешно", "зашло", "в голос"},
+    "agreement": {"жиза", "жизненно", "в точку", "прям в точку", "точно в точку"},
+    "dislike": {"не смешно", "совсем не смешно", "несмешно", "вообще не смешно", "не зашло", "кринж", "кринжово"},
+    "fatigue": {"задолбал", "надоело"},
+    "repetition": {"повторяешься", "опять одно и то же", "ты повторяешься", "уже было"},
+}
+
+
+def reply_feedback(text: str) -> ReplyFeedback | None:
+    if not text or len(text) > 100 or ".." in text:
+        return None
+    phrase = " ".join(text.casefold().replace("ё", "е").split()).strip(" !.,)")
+    if re.fullmatch(r"[😂🤣]+", phrase):
+        return ReplyFeedback("laugh", 1)
+    phrase = phrase.strip("😂🤣 !,)")
+    if _LAUGH.fullmatch(phrase) or (phrase and all(_LAUGH.fullmatch(part) for part in re.split("[ ,!]+", phrase))):
+        return ReplyFeedback("laugh", 1)
+    for kind, phrases in _PHRASES.items():
+        if phrase in phrases:
+            return ReplyFeedback(kind, 1 if kind in {"praise", "agreement"} else -1)
+    return None
 
 
 @dataclass

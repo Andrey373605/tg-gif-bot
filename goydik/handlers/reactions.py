@@ -5,7 +5,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 
-from goydik.application.ports import StorageError
+from goydik.application.ports import StateRepository, StorageError
+from goydik.domain.feedback import reply_feedback
+from goydik.handlers.messages import strip_mention
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +44,31 @@ class ReactionTracker:
             self.pending.remove(done)
             done.set()
 
+    async def wait_for_deliveries(self):
+        # Await only sends already started in this chat. No DB connection is held.
+        if self.pending:
+            await asyncio.gather(*(done.wait() for done in self.pending))
+
+    async def record_reply(self, store: StateRepository, update, bot):
+        msg = update.effective_message
+        parent = msg.reply_to_message
+        if (msg.chat_id >= 0 or not parent or parent.chat_id != msg.chat_id
+                or not parent.from_user or parent.from_user.id != bot.id
+                or not msg.from_user or msg.from_user.is_bot or msg.sender_chat
+                or msg.forward_origin or parent.forward_origin
+                or msg.has_protected_content or parent.has_protected_content):
+            return
+        feedback = reply_feedback(strip_mention(msg.text or "", bot.username))
+        if not feedback and not update.edited_message:
+            return
+        await self.wait_for_deliveries()
+        try:
+            await asyncio.to_thread(store.record_reply_feedback, msg.chat_id, parent.message_id,
+                                    msg.from_user.id, msg.message_id, feedback,
+                                    int((msg.edit_date or msg.date).timestamp()), update.update_id)
+        except StorageError:
+            log.warning("Could not save text feedback for message %s", parent.message_id, exc_info=True)
+
     async def record(self, store, update):
         event = update.message_reaction_count or update.message_reaction
         chat, message = event.chat.id, event.message_id
@@ -63,9 +90,7 @@ class ReactionTracker:
                            changed=changed, seq=update.update_id)
 
         self.received += 1
-        # Await only sends already started in this chat. No DB connection is held.
-        if self.pending:
-            await asyncio.gather(*(done.wait() for done in self.pending))
+        await self.wait_for_deliveries()
         try:
             if await asyncio.to_thread(save):
                 self.matched += 1

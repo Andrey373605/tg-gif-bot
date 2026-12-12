@@ -40,6 +40,9 @@ def register(app: Application, *, basic: BasicHandlers, group: GroupHandlers,
     # Group -1 runs before the handlers below and doesn't stop them
     edits = filters.UpdateType.EDITED_MESSAGE & filters.ChatType.GROUPS
     app.add_handler(MessageHandler(groups | edits, group.record_group_message), group=-1)
+    # Capture feedback independently of whether the bot answers, stays silent or fails.
+    app.add_handler(MessageHandler((groups | edits) & filters.REPLY & filters.TEXT,
+                                   chat.reply_feedback), group=-2)
 
     app.add_handler(MessageHandler(private & filters.TEXT, menu.handle_text), group=-2)
     settings = chat.settings

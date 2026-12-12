@@ -39,6 +39,9 @@ class ChatHandlers:
     settings: MemoryHandlers
     pending_descriptions: set[tuple[int, str]] = field(default_factory=set)
 
+    async def reply_feedback(self, update: Update, context: Context):
+        await context.chat_data.reactions.record_reply(self.settings.store, update, context.bot)
+
     async def reaction(self, update: Update, context: Context):
         await context.chat_data.reactions.record(self.settings.store, update)
 

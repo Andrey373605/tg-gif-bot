@@ -6,7 +6,7 @@ from dataclasses import asdict
 from goydik.adapters import training
 from goydik.adapters.analytics import DELIVERY_FIELDS, install_analytics
 from goydik.domain.dialogue import Style
-from goydik.domain.feedback import FEEDBACK_LIMIT
+from goydik.domain.feedback import FEEDBACK_LIMIT, ReplyFeedback
 from goydik.domain.gifs import MAX_SIZE, PER_CHAT
 from goydik.domain.memory import DAY, KINDS, Fact, Meme, Recall, change_style, short
 
@@ -45,7 +45,8 @@ SCHEMA = (
         PRIMARY KEY(chat, message))""",
     "CREATE INDEX IF NOT EXISTS delivery_recent ON deliveries(chat, created DESC)",
     """CREATE TABLE IF NOT EXISTS votes (
-        chat INTEGER, message INTEGER, actor INTEGER, score INTEGER, PRIMARY KEY(chat, message, actor),
+        chat INTEGER, message INTEGER, actor INTEGER, score INTEGER,
+        source TEXT NOT NULL DEFAULT 'reaction', PRIMARY KEY(chat, message, actor),
         FOREIGN KEY(chat, message) REFERENCES deliveries(chat, message) ON DELETE CASCADE)""",
 )
 
@@ -53,11 +54,13 @@ SCHEMA = (
 def install(db):
     for sql in (*SCHEMA, *training.SCHEMA):
         db.execute(sql)
+    if not any(row[1] == "source" for row in db.execute("PRAGMA table_info(votes)").fetchall()):
+        db.execute("ALTER TABLE votes ADD COLUMN source TEXT NOT NULL DEFAULT 'reaction'")
     # Keep the existing public view name pointing at the current export schema.
     view = db.execute("SELECT sql FROM sqlite_schema WHERE type='view' AND name='learning_data'").fetchone()
-    if not view or "learning_data_v2" not in view[0]:
+    if not view or "learning_data_v3" not in view[0]:
         db.execute("DROP VIEW IF EXISTS learning_data")
-        db.execute("CREATE VIEW learning_data AS SELECT * FROM learning_data_v2")
+        db.execute("CREATE VIEW learning_data AS SELECT * FROM learning_data_v3")
     install_analytics(db)
     db.execute("DELETE FROM media_cache WHERE updated<?", (int(time.time()) - 30 * DAY,))
     db.execute("DELETE FROM memories WHERE expires>0 AND expires<=?", (int(time.time()),))
@@ -103,6 +106,7 @@ class StateStore:
                                        AND (?=0 OR kind='обещание') RETURNING id""",
                                        (chat, owner, item, int(promise))).fetchall())
             db.execute("DELETE FROM learning_reactions WHERE chat=? AND actor=?", (chat, owner))
+            db.execute("DELETE FROM reply_feedback WHERE chat=? AND actor=?", (chat, owner))
             db.execute("DELETE FROM learning_examples WHERE chat=? AND author=?", (chat, owner))
             if chat == owner:
                 db.execute("DELETE FROM media_cache WHERE chat=?", (chat,))
@@ -283,6 +287,33 @@ class StateStore:
         with self.connection(write=True) as db:
             return training.save_counts(db, chat, message, counts, changed, seq)
 
+    def record_reply_feedback(self, chat, message, actor, reply_id, feedback: ReplyFeedback | None, changed, seq):
+        if chat >= 0 or message <= 0 or actor <= 0 or reply_id <= 0:
+            return False
+        cutoff = int(self.clock()) - 30 * DAY
+        with self.connection(write=True) as db:
+            # A neutral edit retracts only the vote inferred from that exact reply.
+            # An edit of an older reply must never override a newer opinion.
+            kind, score = (feedback.kind, feedback.score) if feedback else ("", 0)
+            accepted = db.execute("""
+                INSERT INTO reply_feedback(chat,message,actor,reply_id,kind,score,changed,seq)
+                SELECT ?,?,?,?,?,?,?,? WHERE (
+                    EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=? AND created>=?
+                        AND action IN ('reply','gif','sticker'))
+                    OR EXISTS(SELECT 1 FROM learning_examples WHERE chat=? AND message=?))
+                AND (?!=0 OR EXISTS(SELECT 1 FROM reply_feedback
+                    WHERE chat=? AND message=? AND actor=? AND reply_id=?))
+                ON CONFLICT(chat,message,actor) DO UPDATE SET reply_id=excluded.reply_id,
+                    kind=excluded.kind,score=excluded.score,changed=excluded.changed,seq=excluded.seq
+                WHERE (excluded.reply_id,excluded.changed,excluded.seq)>=(reply_id,changed,seq)
+                RETURNING score
+            """, (chat, message, actor, reply_id, kind, score, changed, seq,
+                  chat, message, cutoff, chat, message, score, chat, message, actor, reply_id)).fetchall()
+            if not accepted:
+                return False
+            self._apply_vote(db, chat, message, actor, None, cutoff)
+            return True
+
     def vote(self, chat, message, actor, score, *, emojis=None, changed=None, seq=0):
         if message <= 0:
             return
@@ -302,21 +333,38 @@ class StateStore:
                     return
             if not live:
                 return archived
-            row = db.execute("""SELECT d.joke,d.meme,coalesce(v.score,0) FROM deliveries d LEFT JOIN votes v
-                ON d.chat=v.chat AND d.message=v.message AND v.actor=? WHERE d.chat=? AND d.message=?""",
-                             (actor, chat, message)).fetchone()
-            if not row or row[2] == score:
-                return archived or bool(row)
-            joke, meme, old = row
-            if score:
-                db.execute("INSERT OR REPLACE INTO votes VALUES (?,?,?,?)", (chat, message, actor, score))
-            else:
-                db.execute("DELETE FROM votes WHERE chat=? AND message=? AND actor=?", (chat, message, actor))
-            if joke:
-                db.execute("""UPDATE joke_stats SET positive_reactions=max(0,positive_reactions+?),
-                    negative_reactions=max(0,negative_reactions+?) WHERE chat=? AND joke=?""",
-                           (int(score > 0) - int(old > 0), int(score < 0) - int(old < 0), chat, joke))
-            if meme:
-                db.execute("UPDATE lore SET popularity=popularity+? WHERE chat=? AND id=?",
-                           (score - old, chat, meme))
+            self._apply_vote(db, chat, message, actor, score, now - 30 * DAY)
             return True
+
+    @staticmethod
+    def _apply_vote(db, chat, message, actor, reaction, cutoff):
+        # None means only the text changed. Explicit +/- emoji takes precedence.
+        row = db.execute("""
+            SELECT d.joke,d.meme,coalesce(v.score,0),v.source,coalesce(t.score,0)
+            FROM deliveries d LEFT JOIN votes v ON d.chat=v.chat AND d.message=v.message AND v.actor=?
+            LEFT JOIN reply_feedback t ON t.chat=d.chat AND t.message=d.message AND t.actor=?
+            WHERE d.chat=? AND d.message=? AND d.created>=?
+        """, (actor, actor, chat, message, cutoff)).fetchone()
+        if not row:
+            return
+        joke, meme, old, previous_source, inferred = row
+        if reaction is None and previous_source == "reaction":
+            return
+        score = reaction or inferred
+        source = "reaction" if reaction else "reply"
+        if score == old and (not score or source == previous_source):
+            return
+        if score:
+            db.execute("""INSERT OR REPLACE INTO votes(chat,message,actor,score,source)
+                          VALUES (?,?,?,?,?)""", (chat, message, actor, score, source))
+        else:
+            db.execute("DELETE FROM votes WHERE chat=? AND message=? AND actor=?", (chat, message, actor))
+        if old == score:
+            return
+        if joke:
+            db.execute("""UPDATE joke_stats SET positive_reactions=max(0,positive_reactions+?),
+                negative_reactions=max(0,negative_reactions+?) WHERE chat=? AND joke=?""",
+                       (int(score > 0) - int(old > 0), int(score < 0) - int(old < 0), chat, joke))
+        if meme:
+            db.execute("UPDATE lore SET popularity=popularity+? WHERE chat=? AND id=?",
+                       (score - old, chat, meme))

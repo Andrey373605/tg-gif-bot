@@ -166,7 +166,8 @@ class AnalyticsHandlers:
             lines.append("Webhook отсутствует. При polling настройки подписки задаются при запуске.")
         if not is_admin:
             lines.append("Telegram не присылает реакции без статуса администратора. "
-                         "Назначь бота администратором и поставь новую реакцию на его ответ.")
+                         "Для эмодзи назначь бота администратором и поставь новую реакцию на его ответ. "
+                         "Текстовые ответы оцениваются и без этих прав.")
         state = context.application.chat_data.get(chat)
         tracker = state.reactions if state else None
         lines += ["\nС момента запуска в этой группе",
@@ -181,7 +182,7 @@ class AnalyticsHandlers:
         else:
             lines += ["\nВ базе по этой группе",
                       f"За 30 дней ответов — {stats.replies}, голосов за и против — {stats.votes}",
-                      f"В очереди обучения с реакциями — {stats.rated_pending} из {stats.pending}"]
+                      f"В очереди обучения с оценками или реакциями — {stats.rated_pending} из {stats.pending}"]
         await msg.reply_text("\n".join(lines))
 
     async def command(self, update, context):

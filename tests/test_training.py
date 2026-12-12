@@ -23,6 +23,7 @@ from goydik.application.export import export_parts
 from goydik.application.ports import GoydikError, Reply
 from goydik.application.chat import ChatService, Question
 from goydik.domain.conversation import Conversation
+from goydik.domain.feedback import reply_feedback
 from goydik.domain.jokes import Identity
 from goydik.domain.memory import DAY
 from goydik.domain.training import Example
@@ -74,6 +75,74 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError), tracker.delivery():
             raise RuntimeError("send failed")
         self.assertFalse(tracker.pending)
+
+    def test_short_replies_and_ambiguous_feedback(self):
+        for text in ("хахахаха", "АХАХ!", "ахах ахах", "😂🤣", "ору", "разъебал", "Хорош!",
+                     "гениально", "жиза", "в точку"):
+            self.assertEqual(reply_feedback(text).score, 1, text)
+        for text in ("не смешно", "кринж", "задолбал", "повторяешься"):
+            self.assertEqual(reply_feedback(text).score, -1, text)
+        for text in ("а дальше", "ну да, гениально 🙄", "«хорош»", "гениально...", "не кринж",
+                     "гениально /s", "смешно?", "ахах, это не смешно", "не повторяешься", ""):
+            self.assertIsNone(reply_feedback(text), text)
+
+    def test_text_vote_merges_with_emoji_in_both_orders_and_survives_restart(self):
+        self.send(10)
+        def reply(text, message=11, seq=1):
+            return self.store.record_reply_feedback(-1, 10, 5, message, reply_feedback(text), self.now, seq)
+
+        self.assertTrue(reply("ахах"))
+        self.assertTrue(reply("ахах"))
+        self.assertFalse(self.store.record_reply_feedback(-2, 10, 5, 11, reply_feedback("хорош"), self.now, 1))
+        self.assertEqual(self.archive.pending_batch(1, 0)[2][0]["reply_feedback"], ["laugh"])
+        self.assertEqual(self.store.recall(-1, 5).feedback.formats[("banter", "reply")].balance, 1)
+        self.store.vote(-1, 10, 5, 1, emojis=["😈"], seq=1)
+        self.db.initialize()
+        self.assertTrue(reply("не смешно", 12))
+        row, = self.archive.rows(rated=True)
+        self.assertEqual((row["score"], row["positive"], row["negative"]), (1, 1, 0))
+        signal, = row["reactions"]
+        self.assertEqual((signal["source"], signal["reply_kind"], signal["reply_score"]),
+                         ("reaction", "dislike", -1))
+        self.assertNotIn("reply_feedback", self.archive.pending_batch(1, 0)[2][0])
+        self.assertFalse(reply("хорош", 11, 3))
+        self.store.vote(-1, 10, 5, 0, emojis=[], seq=2)
+        row, = self.archive.rows(rated=True)
+        self.assertEqual((row["score"], row["reactions"][0]["source"]), (-1, "reply"))
+        self.assertEqual(AnalyticsStore(self.db).overview(1).negative, 1)
+        self.assertTrue(reply("хорош", 12, 4))
+        self.assertTrue(reply("а дальше?", 12, 5))
+        self.assertFalse(reply("ахах", 12, 4))
+        self.assertFalse(list(self.archive.rows(rated=True)))
+        self.assertEqual(AnalyticsStore(self.db).overview(1).rated, 0)
+        self.store.vote(-1, 10, 5, -1, emojis=["👎"], seq=3)
+        self.assertTrue(reply("жиза", 13))
+        self.assertEqual(self.archive.pending_batch(1, 0)[2][0]["score"], -1)
+        self.store.vote(-1, 10, 5, 0, emojis=["🤔"], seq=4)
+        self.assertEqual(self.archive.pending_batch(1, 0)[2][0]["score"], 1)
+        self.store.forget(-1, 5)
+        self.assertFalse(list(self.archive.rows(rated=True)))
+        self.assertEqual(AnalyticsStore(self.db).overview(1).rated, 0)
+        with self.db.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM reply_feedback").fetchone()[0], 0)
+
+    def test_reply_retention_and_anonymous_totals(self):
+        for mid in (10, 20):
+            self.send(mid)
+            self.store.record_reply_feedback(-1, mid, 5, mid + 1, reply_feedback("ору"), self.now, 1)
+        counts = [{"emojis": ["👍"], "count": 2, "score": 1, "anonymous": True, "changed": self.now}]
+        self.store.reaction_counts(-1, 20, counts, self.now, 2)
+        self.assertEqual([r["score"] for r in self.archive.rows()], [1, 2])
+        self.store.reaction_counts(-1, 20, [], self.now, 3)
+        self.assertTrue(self.archive.finish_batch(-1, [1], []))
+        self.assertEqual(AnalyticsStore(self.db).overview(1).positive, 2)
+        self.now += 31 * DAY
+        self.send(30)
+        row, = self.archive.rows(rated=True)
+        self.assertEqual(row["score"], 1)
+        self.assertTrue(self.archive.finish_batch(-1, [2], []))
+        with self.db.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM reply_feedback").fetchone()[0], 0)
 
     async def test_learning_keeps_pending_on_failure_then_removes_only_the_processed_rows(self):
         for i in range(1, BATCH_SIZE + 1):
@@ -295,6 +364,21 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.recall(-1001234567890, 12).style.tease, 0)
                 await message("@unit_bot привет", -1001234567890, 12)
                 group_answer = sent[-1]
+                model.ask.return_value = None
+                await message("хахахаха", -1001234567890, 11)
+                await message("хахахаха", -1001234567890, 11, reply_to_message={**group_answer, "from": user(12)})
+                await message("хахахаха", -1001234567890, 11, reply_to_message=group_answer, has_protected_content=True)
+                self.assertFalse(list(self.archive.rows(rated=True)))
+                await message("хахахаха", -1001234567890, 11, reply_to_message=group_answer)
+                row, = self.archive.rows(rated=True)
+                self.assertEqual((row["answer"], row["score"], row["reactions"][0]["reply_kind"]),
+                                 ("вот это поворот", 1, "laugh"))
+                self.assertEqual(sent[-1], group_answer)
+                await dispatch(edited_message={"chat": chats[-1001234567890], "message_id": 22, "date": 123,
+                                               "edit_date": 126, "from": user(11), "text": "кринж",
+                                               "reply_to_message": group_answer})
+                self.assertEqual(next(self.archive.rows())["score"], -1)
+                model.ask.return_value = Reply("вот это поворот")
                 await dispatch(message_reaction={"chat": chats[-1001234567890], "message_id": group_answer["message_id"],
                                                 "user": user(11), "date": 123, "old_reaction": [],
                                                 "new_reaction": [{"type": "emoji", "emoji": "🔥"}]})
@@ -317,7 +401,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 await message("/reaction_status")
                 self.assertIn("Совпало с ответами бота — 2", sent[-1]["text"])
                 self.assertIn("голосов за и против — 1", sent[-1]["text"])
-                self.assertIn("с реакциями — 1 из 1", sent[-1]["text"])
+                self.assertIn("с оценками или реакциями — 1 из 1", sent[-1]["text"])
                 for uid, chat in ((12, 12), (11, -1001234567890), (11, 11)):
                     await dispatch(callback_query={"id": str(uid), "chat_instance": "chat", "from": user(uid),
                                                    "message": {**sent[-1], "chat": chats[chat]}, "data": "export:csv:7"})

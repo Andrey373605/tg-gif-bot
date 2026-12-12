@@ -5,6 +5,7 @@ from typing import NamedTuple, Protocol
 
 from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking, ReactionStats
 from goydik.domain.dialogue import ReplyPlan, Style
+from goydik.domain.feedback import ReplyFeedback
 from goydik.domain.memory import Fact, Meme, Recall
 from goydik.domain.history import Entry
 from goydik.domain.routing import Attempt
@@ -71,6 +72,8 @@ class StateRepository(MediaCache, Protocol):
     def record(self, chat, message, joke, meme, fingerprint, tags, *, action="reply", intent="",
                tone="", uid="", elapsed_ms=None, retried=False, example: Example | None = None) -> None: ...
     def vote(self, chat, message, actor, score, *, emojis=None, changed=None, seq=0) -> bool: ...
+    def record_reply_feedback(self, chat: int, message: int, actor: int, reply_id: int,
+                              feedback: ReplyFeedback | None, changed: int, seq: int) -> bool: ...
     def reaction_counts(self, chat, message, counts, changed, seq) -> bool: ...
 
 

@@ -96,10 +96,8 @@ class AnalyticsStore:
                 SELECT (SELECT count(*) FROM recent),
                        (SELECT count(*) FROM recent JOIN votes USING(chat,message)),
                        count(*),
-                       count(*) FILTER (WHERE coalesce(a.items!='[]', EXISTS(
-                           SELECT 1 FROM learning_reactions r
-                           WHERE r.chat=e.chat AND r.message=e.message AND r.emojis!='[]')))
-                FROM learning_examples e LEFT JOIN learning_reaction_counts a USING(chat,message)
+                       count(*) FILTER (WHERE v.reactions!='[]')
+                FROM learning_examples e JOIN learning_data_v3 v ON v.id=e.id
                 WHERE e.chat=?
             """, (chat, self.since(30), chat)).fetchone()
         return ReactionStats(*row)
