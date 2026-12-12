@@ -39,6 +39,9 @@ class ChatHandlers:
     settings: MemoryHandlers
     pending_descriptions: set[tuple[int, str]] = field(default_factory=set)
 
+    async def reaction(self, update: Update, context: Context):
+        await context.chat_data.reactions.record(self.settings.store, update)
+
     async def observe_animation(self, update, context):
         msg = update.message
         if not self.service or msg.has_protected_content:
@@ -223,6 +226,11 @@ class ChatHandlers:
                     return
             except TelegramError:
                 pass
+        with context.chat_data.reactions.delivery():
+            await self.send_reply(msg, context, question, reply, elapsed)
+
+    async def send_reply(self, msg, context, question, reply, elapsed):
+        memory = context.chat_data.conversation
         sent = None
         if reply.sticker:
             try:

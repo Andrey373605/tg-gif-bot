@@ -14,6 +14,7 @@ from goydik.domain.conversation import Conversation
 from goydik.application.summaries import SummarySession
 from goydik.handlers.joke_admin import JokeAdmin
 from goydik.handlers.joke_menu import entry_keyboard
+from goydik.handlers.reactions import ReactionTracker
 
 log = logging.getLogger(__name__)
 INC_COOLDOWN = 60  # seconds between reports from one user, so nobody can flood the admin
@@ -56,6 +57,7 @@ INC_USAGE = (
 class ChatState:
     conversation: Conversation = field(default_factory=Conversation)
     summaries: SummarySession | None = None
+    reactions: ReactionTracker = field(default_factory=ReactionTracker)
 
     def summary_session(self) -> SummarySession:
         if self.summaries is None:

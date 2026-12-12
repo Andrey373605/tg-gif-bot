@@ -47,7 +47,7 @@ def register(app: Application, *, basic: BasicHandlers, group: GroupHandlers,
                                    admin.protect(settings.edited_text)), group=-3)
     app.add_handler(MessageHandler(groups & filters.ANIMATION, chat.observe_animation), group=1)
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, admin.protect(settings.observe_event)), group=1)
-    app.add_handler(MessageReactionHandler(settings.reaction,
+    app.add_handler(MessageReactionHandler(chat.reaction,
                                            message_reaction_types=MessageReactionHandler.MESSAGE_REACTION))
     app.add_handler(CommandHandler(MEMORY_COMMANDS, admin.protect(settings.command), filters=private))
     app.add_handler(CommandHandler("gif_save", admin.protect(chat.save_gif), filters=private))

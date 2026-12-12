@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import json
@@ -13,6 +14,7 @@ from telegram.request import HTTPXRequest
 
 import bot
 import export_learning
+from goydik.adapters.analytics import AnalyticsStore
 from goydik.adapters.database import JokeStore
 from goydik.adapters.state import StateStore
 from goydik.adapters.training import TrainingStore
@@ -24,6 +26,7 @@ from goydik.domain.conversation import Conversation
 from goydik.domain.jokes import Identity
 from goydik.domain.memory import DAY
 from goydik.domain.training import Example
+from goydik.handlers.reactions import ReactionTracker
 
 
 class TrainingTests(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +42,35 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
     def send(self, message, chat=-1, author=12, prompt="шутка", answer="ответ"):
         self.store.record(chat, message, None, 0, "", "", intent="banter", tone="поддержи разговор",
                           example=Example(author, prompt, answer))
+
+    async def test_reaction_during_send_waits_until_delivery_is_recorded(self):
+        chat = -1001234567890
+        tracker = ReactionTracker()
+        reports = AnalyticsStore(self.db, lambda: self.now)
+        update = Update.de_json({"update_id": 45, "message_reaction": {
+            "chat": {"id": chat, "type": "supergroup"}, "message_id": 72, "date": self.now,
+            "user": {"id": 8, "first_name": "Иван", "is_bot": False},
+            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}, None)
+        with tracker.delivery():
+            reaction = asyncio.create_task(tracker.record(self.store, update))
+            await asyncio.sleep(0)
+            self.assertEqual(tracker.received, 1)
+            self.assertFalse(reaction.done())
+            self.send(72, chat=chat)
+        await asyncio.wait_for(reaction, timeout=3)
+        self.assertEqual((tracker.matched, tracker.errors), (1, 0))
+        self.assertEqual(reports.reaction_stats(chat), (1, 1, 1, 1))
+        self.assertEqual(reports.reaction_stats(-2), (0, 0, 0, 0))
+        self.assertTrue(self.store.reaction_counts(chat, 72, [], self.now, 90))
+        self.assertEqual(reports.reaction_stats(chat).rated_pending, 0)
+        self.assertTrue(self.archive.finish_batch(chat, [1], []))
+        self.assertEqual(reports.reaction_stats(chat), (1, 1, 0, 0))
+
+    async def test_failed_delivery_does_not_block_reactions(self):
+        tracker = ReactionTracker()
+        with self.assertRaises(RuntimeError), tracker.delivery():
+            raise RuntimeError("send failed")
+        self.assertFalse(tracker.pending)
 
     async def test_learning_keeps_pending_on_failure_then_removes_only_the_processed_rows(self):
         for i in range(1, BATCH_SIZE + 1):
@@ -188,6 +220,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         me = {"id": 42, "is_bot": True, "first_name": "Гойдик", "username": "unit_bot"}
         chats = {i: {"id": i, "type": "private" if i > 0 else "supergroup"} for i in [11, 12, -1001234567890]}
         commands, sent, files, callbacks = [], [], [], []
+        member_status = "member"
 
         async def telegram(request, url, method, request_data=None, **kwargs):
             endpoint = url.rsplit("/", 1)[-1]
@@ -196,7 +229,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 result = me
             elif endpoint == "getChatMember":
                 self.assertEqual(int(args["chat_id"]), -1001234567890)
-                result = {"status": "creator", "user": me, "is_anonymous": False}
+                result = {"status": member_status, "user": me, "is_anonymous": False}
             elif endpoint == "getWebhookInfo":
                 result = {"url": "https://example.invalid/hidden", "has_custom_certificate": False,
                           "pending_update_count": 0, "allowed_updates": ["message_reaction", "message_reaction_count"]}
@@ -240,7 +273,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse({"style", "scope", "remember", "memory", "lore", "gif_save", "export_learning"} & set(commands))
                 for chat, uid in ((-1001234567890, 11), (-1001234567890, 12), (12, 12)):
                     for text in ("/style подколы 9", "/remember привет", "/scope -1001234567890", "/gif_save", "/stats",
-                                 "/learning", "/joke_add общий | текст", "/export_learning"):
+                                 "/learning", "/reaction_status", "/joke_add общий | текст", "/export_learning"):
                         await message(text, chat, uid)
                     self.assertFalse(sent or files)
                     await message("/help", chat, uid)
@@ -248,6 +281,9 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 await message("/help")
                 self.assertIn("/style", sent[-1]["text"])
                 await message("/scope -1001234567890")
+                await message("/reaction_status")
+                self.assertIn("Telegram не присылает реакции", sent[-1]["text"])
+                member_status = "creator"
                 await message("/reaction_status")
                 self.assertIn("Бот — администратор", sent[-1]["text"])
                 self.assertIn("включены", sent[-1]["text"])
@@ -275,6 +311,10 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 archived, = self.archive.rows(rated=True)
                 self.assertEqual(archived["positive"], 3)
                 self.assertTrue(archived["reactions"][0]["anonymous"])
+                await message("/reaction_status")
+                self.assertIn("Совпало с ответами бота — 2", sent[-1]["text"])
+                self.assertIn("голосов за и против — 1", sent[-1]["text"])
+                self.assertIn("с реакциями — 1 из 1", sent[-1]["text"])
                 for uid, chat in ((12, 12), (11, -1001234567890), (11, 11)):
                     await dispatch(callback_query={"id": str(uid), "chat_instance": "chat", "from": user(uid),
                                                    "message": {**sent[-1], "chat": chats[chat]}, "data": "export:csv:7"})

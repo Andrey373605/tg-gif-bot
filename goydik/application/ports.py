@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking
+from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking, ReactionStats
 from goydik.domain.dialogue import ReplyPlan, Style
 from goydik.domain.memory import Fact, Meme, Recall
 from goydik.domain.history import Entry
@@ -22,6 +22,7 @@ class MetricsRepository(Protocol):
 
 
 class Reports(Protocol):
+    def reaction_stats(self, chat: int) -> ReactionStats: ...
     def overview(self, days: int) -> Overview: ...
     def model_stats(self, days: int, task: str) -> list[ModelStats]: ...
     def rankings(self, days: int, category: str) -> list[Ranking]: ...

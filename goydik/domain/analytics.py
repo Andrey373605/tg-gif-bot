@@ -38,6 +38,13 @@ class Overview:
     retries: int
 
 
+class ReactionStats(NamedTuple):
+    replies: int
+    votes: int
+    pending: int
+    rated_pending: int
+
+
 class MediaStats(NamedTuple):
     gifs: int
     described: int

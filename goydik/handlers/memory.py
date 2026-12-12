@@ -66,56 +66,12 @@ def display_style(style):
     )
 
 
-def emoji_key(reaction):
-    if emoji := getattr(reaction, "emoji", None):
-        return emoji
-    if custom := getattr(reaction, "custom_emoji_id", None):
-        return "custom:" + custom
-    return str(reaction.type)
-
-
-def reaction_score(emojis):
-    return -1 if emojis & {"👎", "💩"} else int(bool(emojis & {"🤣", "😂", "😁", "🔥", "👍", "❤", "❤️"}))
-
-
 @dataclass
 class MemoryHandlers:
     store: StateRepository
     index: MediaIndex | None = None
     drafts: dict[str, Draft] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    async def reaction(self, update, context):
-        if counts := update.message_reaction_count:
-            changed = int(counts.date.timestamp())
-            items = [{"emojis": [emoji], "count": entry.total_count, "score": reaction_score({emoji}),
-                      "changed": changed, "anonymous": True}
-                     for entry in counts.reactions if entry.total_count > 0 for emoji in (emoji_key(entry.type),)]
-            try:
-                saved = await asyncio.to_thread(self.store.reaction_counts, counts.chat.id, counts.message_id,
-                                                items, changed, update.update_id)
-                if saved:
-                    log.info("Saved anonymous reaction counts for message %s", counts.message_id)
-            except StorageError:
-                log.warning("Could not save anonymous reaction counts", exc_info=True)
-            return
-        change = update.message_reaction
-        if not change or (change.user and change.user.is_bot):
-            return
-        actor = change.user or change.actor_chat
-        if not actor:
-            return
-        emojis = {emoji_key(r) for r in change.new_reaction}
-        try:
-            saved = await asyncio.to_thread(self.store.vote, change.chat.id, change.message_id, actor.id,
-                                            reaction_score(emojis), emojis=emojis,
-                                            changed=int(change.date.timestamp()), seq=update.update_id)
-            if saved:
-                log.info("Saved reaction update for message %s", change.message_id)
-            else:
-                log.debug("Reaction has no matching bot message or was superseded (%s)", change.message_id)
-        except StorageError:
-            log.warning("Could not save reaction", exc_info=True)
 
     async def observe_event(self, update, context):
         msg = update.message

@@ -2,7 +2,7 @@
 import time
 from hashlib import sha256
 
-from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking
+from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking, ReactionStats
 from goydik.domain.feedback import FEEDBACK_LIMIT, MIN_RATED, Signal
 from goydik.domain.memory import DAY
 from goydik.domain.routing import Attempt, HORIZON, WINDOW
@@ -86,6 +86,23 @@ class AnalyticsStore:
                 FROM ranked GROUP BY model ORDER BY count(*) DESC,model LIMIT 12
             """, (self.since(days), task, task)).fetchall()
         return [ModelStats(*row) for row in rows]
+
+    def reaction_stats(self, chat):
+        with self.connection() as db:
+            row = db.execute("""
+                WITH recent AS (
+                    SELECT chat,message FROM deliveries WHERE chat=? AND message>0 AND created>=?
+                )
+                SELECT (SELECT count(*) FROM recent),
+                       (SELECT count(*) FROM recent JOIN votes USING(chat,message)),
+                       count(*),
+                       count(*) FILTER (WHERE coalesce(a.items!='[]', EXISTS(
+                           SELECT 1 FROM learning_reactions r
+                           WHERE r.chat=e.chat AND r.message=e.message AND r.emojis!='[]')))
+                FROM learning_examples e LEFT JOIN learning_reaction_counts a USING(chat,message)
+                WHERE e.chat=?
+            """, (chat, self.since(30), chat)).fetchone()
+        return ReactionStats(*row)
 
     def overview(self, days):
         with self.connection() as db:

@@ -21,7 +21,7 @@ COMMANDS = {"stats": "overview", "models": "models", "model_stats": "models",
 PAGES = {"overview": "Обзор", "models": "Модели", "learning": "Обучение", "jokes": "Приколы", "gifs": "Гифки"}
 TASK_NAMES = {"all": "Все", "reply": "Диалоги", "summary": "Сводки", "gif": "GIF", "photo": "Фото", "learning": "Обучение"}
 CALLBACK = re.compile(r"^stats:(overview|models|learning|jokes|gifs):(1|7|30):(all|reply|summary|gif|photo|learning)$")
-ACTIONS = {"reply": "Текст", "gif": "Гифки", "sticker": "Стикеры", "reaction": "Реакции",
+ACTIONS = {"reply": "Текст", "gif": "Гифки", "sticker": "Стикеры", "reaction": "Гойдик ответил реакцией",
            "silence": "Промолчал", "error": "Ошибки"}
 INTENTS = {"banter": "болтовня", "technical": "технические вопросы", "question": "вопросы",
            "serious": "серьёзные темы", "support": "поддержка", "celebrate": "поздравления",
@@ -164,6 +164,24 @@ class AnalyticsHandlers:
             lines.append("События реакций в webhook — " + ("включены" if enabled else "не подтверждены"))
         else:
             lines.append("Webhook отсутствует. При polling настройки подписки задаются при запуске.")
+        if not is_admin:
+            lines.append("Telegram не присылает реакции без статуса администратора. "
+                         "Назначь бота администратором и поставь новую реакцию на его ответ.")
+        state = context.application.chat_data.get(chat)
+        tracker = state.reactions if state else None
+        lines += ["\nС момента запуска в этой группе",
+                  f"Событий реакций на все сообщения — {tracker.received if tracker else 0}",
+                  f"Совпало с ответами бота — {tracker.matched if tracker else 0}",
+                  f"Ошибок записи — {tracker.errors if tracker else 0}"]
+        try:
+            stats = await asyncio.to_thread(self.reports.reaction_stats, chat)
+        except StorageError:
+            log.warning("Could not read reaction statistics", exc_info=True)
+            lines.append("Статистика базы временно недоступна.")
+        else:
+            lines += ["\nВ базе по этой группе",
+                      f"За 30 дней ответов — {stats.replies}, голосов за и против — {stats.votes}",
+                      f"В очереди обучения с реакциями — {stats.rated_pending} из {stats.pending}"]
         await msg.reply_text("\n".join(lines))
 
     async def command(self, update, context):
