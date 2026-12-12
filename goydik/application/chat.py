@@ -9,7 +9,8 @@ from goydik.application.cache import MediaIndex
 from goydik.application.library import GifLibrary
 from goydik.application.ports import GoydikError, JokeRepository, LanguageModel, Reply, StateRepository, StorageError
 from goydik.domain.conversation import Conversation, fresh_gifs, question_line
-from goydik.domain.dialogue import PROTECTED, ReplyPlan, gif_rank, intent_for, recurring_phrase, similar, words
+from goydik.domain.dialogue import PROTECTED, ReplyPlan, intent_for, recurring_phrase, similar, words
+from goydik.domain.gifs import shortlist
 from goydik.domain.memory import SENSITIVE, Recall, allowed_candidate
 from goydik.domain.jokes import Identity
 from goydik.domain.training import matching_notes
@@ -66,16 +67,21 @@ class ChatService:
                 return [], False
 
         await self.library.load(q.chat_id)
-        available = [gif for gif in reversed(self.gifs.choices(q.chat_id)) if not style.blocked(gif["about"])]
+        available = [gif for gif in reversed(self.gifs.choices(q.chat_id))
+                     if gif["about"].strip() and not style.blocked(gif["about"])]
         if not explicit:
             available = [gif for gif in available if feedback.gif_score(gif["uid"]) > -0.3]
         choices = fresh_gifs(available, q.text, lines)
         if not choices:
             # Small collections can be reused after the pause. Don't mirror the incoming GIF.
-            choices = available if explicit else fresh_gifs(available, q.text, lines[-2:])
-        choices.sort(key=lambda g: (gif_rank(g, q.text, intent), feedback.gif_score(g["uid"])), reverse=True)
-        match = choices and (gif_rank(choices[0], q.text, intent) > 0 or intent == "laugh")
-        return choices, bool(explicit or match)
+            choices = fresh_gifs(available, q.text, [] if explicit else lines[-2:])
+        # A mention on someone else's message keeps the GIF request in caller_text.
+        query = q.caller_text or q.text
+        if q.text != query:
+            lines = [*lines, "Реплика: " + q.text]
+        elif q.note and q.parent:
+            lines = [*lines, "Ответ: " + q.note]
+        return shortlist(choices, query, intent, lines, feedback)
 
     async def answer(self, memory: Conversation, q: Question) -> Reply | None:
         intent = intent_for(q.caller_text or q.text)
@@ -111,6 +117,8 @@ class ChatService:
                 choices, prefer = await self.media_choices(memory, q, lines, style, intent, recall.feedback)
 
         if want_gif and not choices:
+            if q.in_group and any(not g["about"].strip() for g in self.gifs.choices(q.chat_id)):
+                return Reply("Пока нет подходящей гифки с описанием. Попробуй чуть позже.", intent="gif")
             return Reply("Пока нет подходящих гифок. Кинь одну в чат, и я смогу её использовать." if q.in_group
                          else "Я собираю гифки только в группах.", intent="gif")
         can_suggest = bool(sender_id and not q.replied and not SENSITIVE.search(q.text))
@@ -204,8 +212,12 @@ class ChatService:
 
 def select_format(reply, plan, choices):
     if plan.intent == "gif":
+        if reply.gif not in choices and not plan.prefer_gif:
+            return Reply("Подходящей гифки в коллекции пока нет.", intent="gif")
         selected = reply.gif if reply.gif in choices else choices[0]
-        alternatives = tuple(item for item in choices if item["uid"] != selected["uid"])[:2]
+        alternatives = ()
+        if plan.prefer_gif:
+            alternatives = tuple(item for item in choices if item["uid"] != selected["uid"])[:2]
         return Reply(reply.text if reply.gif == selected else "", selected, action="gif", intent="gif",
                      alternatives=alternatives)
     if plan.intent == "sticker" and plan.stickers:

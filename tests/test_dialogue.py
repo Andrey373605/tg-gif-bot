@@ -16,7 +16,7 @@ from goydik.application.library import GifLibrary
 from goydik.application.ports import GoydikError, Reply, StorageError
 from goydik.domain.conversation import Conversation
 from goydik.domain.dialogue import ReplyPlan, intent_for
-from goydik.domain.gifs import PER_CHAT
+from goydik.domain.gifs import IN_PROMPT, PER_CHAT
 from goydik.domain.jokes import Identity
 from goydik.domain.memory import DAY
 
@@ -277,10 +277,58 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(direct.gif["id"], "a")
         self.assertFalse(direct.alternatives)
 
+    async def test_gif_request_prefers_full_description_even_outside_recent_sixty(self):
+        add = self.service.gifs.add
+        add(-1, "match", "old", "Котики танцуют в кругу, надпись «эщкере»")
+        for i in range(70):
+            add(-1, str(i), str(i), "Человек смотрит в камеру")
+        add(-1, "partial", "dog", "Пёс пляшет на сцене")
+        add(-1, "partial2", "cat", "Кот спит")
+        add(-1, "unseen", "blank", " ")
+        add(-2, "foreign", "other", "Танцующий кот")
+        result = await self.ask("кинь гифку с танцующим котом")
+        self.assertEqual(result.gif["id"], "match")
+        self.assertFalse(result.alternatives)
+        self.assertEqual([g["id"] for g in self.model.ask.await_args.kwargs["gifs"]], ["match"])
+        self.assertEqual((await self.ask("гифку с надписью эщкере")).gif["id"], "match")
+        self.model.ask.side_effect = GoydikError("quota")
+        self.assertEqual((await self.ask("скинь гифку с собачкой")).gif["id"], "partial")
+        self.assertIsNotNone((await self.ask("/goydik@unit_bot кинь гифку")).gif)
+        self.assertIsNone((await self.ask("кинь гифку с танцующим драконом")).gif)
+
+    async def test_gif_shortlist_context_and_emotional_matches(self):
+        add = self.service.gifs.add
+        add(-1, "emotion", "t", "Шокированная черепаха с выпученными глазами")
+        for i in range(20):
+            add(-1, str(i), str(i), "Человек смотрит в камеру")
+        add(-1, "blank", "blank", "")
+        self.memory.remember(1, "Иван", "я в шоке")
+        result = await self.ask("кинь гифку")
+        self.assertEqual(result.gif["id"], "emotion")
+        options = self.model.ask.await_args.kwargs["gifs"]
+        self.assertEqual(len(options), IN_PROMPT)
+        self.assertTrue(all(g["about"] for g in options))
+        self.assertIsNone((await self.ask("привет")).gif)
+        self.assertIsNone((await self.ask("ахахаха")).gif)
+        self.assertEqual((await self.ask("офигеть")).gif["id"], "emotion")
+
+    async def test_semantic_model_can_choose_when_keywords_do_not_match(self):
+        choice = self.service.gifs.add(-1, "a", "cat", "Кот на диване")
+        self.service.gifs.add(-1, "b", "bird", "Птица в полёте")
+        self.model.ask.return_value = Reply("", gif=choice, action="gif")
+        result = await self.ask("кинь гифку с пушистым лежебокой")
+        self.assertEqual(result.gif["id"], "a")
+        self.assertFalse(result.alternatives)
+        self.model.ask.return_value = Reply("нет")
+        self.assertIsNone((await self.ask("кинь гифку с динозавром")).gif)
+
     async def test_empty_collection_and_sticker(self):
         reply = await self.ask("кинь гифку")
         self.assertIn("Кинь одну", reply.text)
         self.assertNotIn("/gif_save", reply.text)
+        self.service.gifs.add(-1, "blank", "blank", "")
+        self.assertIsNone((await self.ask("кинь гифку")).gif)
+        self.model.ask.assert_not_awaited()
         self.memory.remember(4, "Лена", "[стикер]", sticker={"id": "st", "emoji": "😀"})
         self.assertEqual((await self.ask("дай стикер")).sticker, "st")
 

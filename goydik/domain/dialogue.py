@@ -18,7 +18,8 @@ TOPICS = {
 }
 GIF_REQUEST = re.compile(
     r"(?:^|\b)(?:кинь|скинь|пришли|покажи|хочу|дай|давай|ответь|подбери|отправь|можно)"
-    r".{0,45}?\b(?:гиф\w*|gif\w*)\b|^(?:гиф(?:ку|ка|кой|очка|очку)?|gif)(?:\s+плиз)?[!? .]*$", re.I,
+    r".{0,45}?\b(?:гиф\w*|gif\w*)\b|^(?:гиф(?:ку|ка|кой|очка|очку)?|gif)(?:\s+плиз)?[!? .]*$"
+    r"|^(?:гифку|гифочку|gif)\s+(?:с|со|про|где|на)\s+", re.I,
 )
 PROTECTED = {"serious", "technical", "question", "support", "clarify"}
 REACTIONS = ("👍", "❤️", "🔥", "😁", "🤔", "👏", "🤣", "😢", "🤯", "🤝", "🤡", "🗿")
@@ -103,13 +104,6 @@ class ReplyPlan:
 def similar(first, second):
     a, b = words(first), words(second)
     return bool(a and b and (a == b or (len(a & b) >= 2 and len(a & b) / len(a | b) >= .6)))
-
-
-def gif_rank(gif, text, intent):
-    description = gif["about"].lower()
-    cues = {"laugh": "смех|сме[её]т|рж[её]т|хохоч", "celebrate": "аплод|поздрав|празд|радост",
-            "tease": "глаза|закатыва|сарказм|ирони", "banter": "удив|шок|растеря"}
-    return 3 * len(words(description) & words(text)) + int(bool(re.search(cues.get(intent, r"(?!)"), description)))
 
 
 def recurring_phrase(text, lines):
