@@ -21,7 +21,8 @@ LORE_HELP = "/lore add название | значение | когда прим
 STYLE_HELP = (
     "Меняй по одному параметру. Например /style имя Саша или /style стоп работа, деньги. "
     "Для очистки текстового поля укажи минус.\n"
-    "/style подколы 0–10 · /style темы … · /style юмор …\n"
+    "/style подколы 0–10 · Можно и так — /style подколы 7/10\n"
+    "/style темы … · /style юмор …\n"
     "/style гифки нет|редко|обычно|часто"
 )
 
@@ -61,8 +62,8 @@ def person(msg):
 def display_style(style):
     return (
         f"Обращение — {style.name or 'по умолчанию'}\nПодколы — {style.tease}/10\n"
-        f"Темы — {style.interests or '—'}\nЮмор — {style.humor or '—'}\n"
-        f"Стоп-темы — {style.avoid or '—'}\nГифки — {style.gifs}\n\n{STYLE_HELP}"
+        f"Темы — {style.interests or 'не заданы'}\nЮмор — {style.humor or 'по умолчанию'}\n"
+        f"Стоп-темы — {style.avoid or 'не заданы'}\nГифки — {style.gifs}\n\n{STYLE_HELP}"
     )
 
 
@@ -126,7 +127,8 @@ class MemoryHandlers:
             elif command == "style":
                 style_owner = 0 if chat != msg.chat_id else owner
                 style = await asyncio.to_thread(self.store.style, chat, style_owner, key or None, value)
-                await msg.reply_text(f"Чат {chat}\n" + display_style(style))
+                scope = f"Группа {chat}" if chat < 0 else "Личные настройки · /scope для выбора группы"
+                await msg.reply_text(f"{scope}\n" + display_style(style))
             elif command == "memory":
                 if args in ("on", "off"):
                     if chat != msg.chat_id:

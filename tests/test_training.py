@@ -352,6 +352,10 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("/style", sent.pop()["text"])
                 await message("/help")
                 self.assertIn("/style", sent[-1]["text"])
+                await message("/style подколы 10/10")
+                self.assertIn("Личные настройки", sent[-1]["text"])
+                self.assertIn("Подколы — 10/10", sent[-1]["text"])
+                self.assertEqual(self.store.recall(11, 11).style.tease, 10)
                 await message("/scope -1001234567890")
                 await message("/reaction_status")
                 self.assertIn("Telegram не присылает реакции", sent[-1]["text"])
@@ -360,8 +364,18 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Бот — администратор", sent[-1]["text"])
                 self.assertIn("включены", sent[-1]["text"])
                 self.assertNotIn("hidden", sent[-1]["text"])
+                for value in ("0", "0/10", "7 / 10", "10", "10/10"):
+                    await message("/style подколы " + value)
+                    self.assertIn("Группа -1001234567890", sent[-1]["text"])
+                    self.assertEqual(self.store.recall(-1001234567890, 12).style.tease, int(value.split("/")[0]))
+                for invalid in ("11/10", "7/5", "-1", "3.5", "10/10/10", ""):
+                    await message("/style подколы " + invalid)
+                    self.assertIn("от 0 до 10", sent[-1]["text"])
+                await message("/style")
+                self.assertIn("Подколы — 10/10", sent[-1]["text"])
                 await message("/style подколы 0")
                 self.assertEqual(self.store.recall(-1001234567890, 12).style.tease, 0)
+                self.assertEqual(self.store.recall(11, 11).style.tease, 10)
                 await message("@unit_bot привет", -1001234567890, 12)
                 group_answer = sent[-1]
                 model.ask.return_value = None

@@ -36,8 +36,11 @@ def change_style(style, key, value):
     fields = {"имя": "name", "темы": "interests", "юмор": "humor", "стоп": "avoid"}
     if key in fields:
         return replace(style, **{fields[key]: "" if value == "-" else short(value, 80)})
-    if key == "подколы" and value in {str(n) for n in range(11)}:
-        return replace(style, tease=int(value))
+    if key == "подколы":
+        level = re.fullmatch(r"(10|[0-9])(?:\s*/\s*10)?", value.strip())
+        if not level:
+            raise ValueError("Укажи целое число от 0 до 10. Например /style подколы 7 или /style подколы 7/10.")
+        return replace(style, tease=int(level[1]))
     if key == "гифки" and value in {"нет", "редко", "обычно", "часто"}:
         return replace(style, gifs=value)
     if key == "память" and value in {"on", "off"}:
