@@ -126,6 +126,15 @@ def resolve(people, text, mentions, reply, sender):
     return identity, match_identity(people, identity) if identity else None
 
 
+def discussion_person(people: list[Profile], text: str) -> Profile | None:
+    """Earlier messages only have plain text, without Telegram mention entities."""
+    mention = MENTION.search(text)
+    if mention:
+        handle = mention.group()
+        return match_identity(people, Identity(handle, handle))
+    return match_name(people, text)
+
+
 def build_context(identity, person, personal, common):
     sections = []
     label = None

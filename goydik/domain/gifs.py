@@ -81,10 +81,11 @@ def shortlist(gifs, text, intent, history, feedback, person_patterns=()):
     """Return descriptions for Gemini and whether a local fallback is justified."""
     query = re.sub(r"^/(?:goydik|g)(?:@\w+)?\s+", "", text, flags=re.I)
     explicit = intent == "gif"
-    if explicit and person_patterns:
+    personal = False
+    if person_patterns and intent in {"gif", "banter", "laugh", "tease"}:
         normalized = name_key(query)
         named = next((p for p in person_patterns if p.search(normalized)), None)
-        if named:
+        if named or not explicit:
             def depicts_person(gif):
                 about = name_key(gif["about"])
                 return any(pattern.search(about) for pattern in person_patterns)
@@ -92,13 +93,15 @@ def shortlist(gifs, text, intent, history, feedback, person_patterns=()):
             matches = [gif for gif in gifs if depicts_person(gif)]
             if matches:
                 gifs = matches
-                query = named.sub(" ", normalized)
+                personal = True
+                if named:
+                    query = named.sub(" ", normalized)
     terms, concepts = _features(query)
     if intent in {"laugh", "tease", "celebrate"}:
         concepts.add(intent)
     if intent == "celebrate":
         concepts.add("applause")
-    # Use past lines only to break ties. Never trigger a GIF just because of history.
+    # Outside the resolved subject, history only breaks ties.
     context = " ".join(line.partition(": ")[2] for line in history[-2:] if "[гифка" not in line)
     prior_terms, prior_concepts = _features(context)
 
@@ -118,4 +121,5 @@ def shortlist(gifs, text, intent, history, feedback, person_patterns=()):
     if best:
         minimum = best if explicit and complete else 1
         ranked = [(score, gif) for score, gif in ranked if score[0] >= minimum]
-    return [gif for _, gif in ranked[:IN_PROMPT]], complete if explicit else bool(best)
+    prefer = complete if explicit else personal or bool(best)
+    return [gif for _, gif in ranked[:IN_PROMPT]], prefer

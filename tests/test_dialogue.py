@@ -309,13 +309,17 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.state.style(-1, 1, "стоп", "Женя")
         self.assertIsNone((await self.ask("кинь гифку с Женей")).gif)
 
-    async def test_gif_profile_aliases_and_external_description_update(self):
+    def add_gif_person(self):
         person = Identity("Женя", "some_name", 88)
         self.db.add(person, "шутка")
         self.db.add_alias(person, "Капитан")
         with self.db.connection(write=True) as db:
             db.execute("UPDATE people SET seed_patterns=? WHERE telegram_id=?",
                        (json.dumps([r"жен[яеюи](?!\w)", "женьк", "женёк", "староста"]), person.telegram_id))
+        return person
+
+    async def test_gif_profile_aliases_and_external_description_update(self):
+        self.add_gif_person()
         self.state.save_animation(-1, dict(id="file", uid="unique", about="Мужчина в очках"))
         await self.service.library.load(-1)
         self.state.save_animation(-1, dict(id="file", uid="unique", about="Женя жуёт"))
@@ -325,6 +329,86 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.ask(text)).gif["id"], "file")
         self.assertIsNone((await self.ask("кинь гифку с женщиной")).gif)
         self.assertIsNone((await self.ask("кинь гифку с женой")).gif)
+
+    async def test_person_gif_as_a_punchline_without_a_request(self):
+        person = self.add_gif_person()
+        add = self.service.gifs.add
+        add(-1, "dance", "d", "Женя танцует")
+        add(-1, "snack", "s", "Мужчина в очках (Женя) молча жуёт")
+        for i in range(20):
+            add(-1, str(i), str(i), "Кот танцует и смеётся")
+        for text in ("опять про Женю", "вот это староста выдал", "Капитан как всегда танцует"):
+            reply = await self.ask(text)
+            self.assertEqual(reply.gif["id"], "dance" if "танцует" in text else "snack")
+            options = self.model.ask.await_args.kwargs
+            self.assertFalse(options["want_gif"])
+            self.assertTrue(all("Женя" in g["about"] for g in options["gifs"]))
+        q = Question(-1, 100, True, "Олег", "ну @some_name молодец", None, "ну @some_name молодец",
+                     [person], None, self.sender)
+        self.assertEqual((await self.service.answer(self.memory, q)).gif["id"], "snack")
+        self.assertEqual(self.model.ask.await_count, 4)
+
+    async def test_person_gif_from_recent_subject_or_quote_keeps_the_correct_addressee(self):
+        self.add_gif_person()
+        self.service.gifs.add(-1, "person", "1", "Женя молча жуёт")
+        self.service.gifs.add(-1, "other", "2", "Кот смеётся")
+        self.memory.remember(96, "Лена", "староста опять проспал", topic=5)
+        self.memory.remember(97, "Олег", "ахаха", topic=5)
+        self.memory.remember(98, "Лена", "не по теме", topic=8)
+        for text in ("ну он даёт", "ахаха", ""):
+            self.assertEqual((await self.ask(text, topic=5)).gif["id"], "person")
+            self.assertEqual(self.model.ask.await_args.kwargs["plan"].target_id, 1)
+        self.memory.remember(99, "Лена", "@some_name опять проспал", topic=5)
+        self.assertEqual((await self.ask("классика", topic=5)).gif["id"], "person")
+        self.db.add(Identity("Саша", telegram_id=45), "другая шутка")
+        self.service.gifs.add(-1, "sasha", "3", "Саша играет")
+        self.assertEqual((await self.ask("ну он и Саша", topic=5)).gif["id"], "sasha")
+        q = Question(-1, 100, True, "Лена", "опять про Женю", "прокомментируй", "ну и дела",
+                     [], Identity("Лена", telegram_id=45), self.sender, parent=12)
+        self.assertEqual((await self.service.answer(self.memory, q)).gif["id"], "person")
+        self.assertEqual(self.model.ask.await_args.kwargs["plan"].target_id, 45)
+
+    async def test_gif_subject_does_not_leak_into_unrelated_turns(self):
+        self.sender = self.add_gif_person()
+        self.service.gifs.add(-1, "person", "1", "Женя жуёт")
+        self.memory.remember(95, "Олег", "староста приехал", topic=5)
+        self.assertIsNone((await self.ask("ну он даёт", topic=6)).gif)
+        self.assertIsNone((await self.ask("идём за пиццей", topic=5)).gif)
+        self.memory.remember(96, "Женя", "идём за пиццей", topic=5)
+        self.memory.remember(97, "Гойдик", "Женя", topic=5)
+        self.assertIsNone((await self.ask("ну он даёт", topic=5)).gif)
+        self.memory.remember(98, "Женя", "[гифка: Женя в очках]", topic=5)
+        self.assertIsNone((await self.ask("ахаха", topic=5)).gif)
+        self.memory.remember(99, "Лена", "Женю уволили", topic=5)
+        self.assertIsNone((await self.ask("вот это да", topic=5)).gif)
+        self.memory.remember(95, "Олег", "Женя приехал")
+        for i in range(96, 99):
+            self.memory.remember(i, "Олег", "ахаха")
+        self.assertIsNone((await self.ask("ну он даёт")).gif)
+
+    async def test_person_gif_respects_boundaries_and_repeat_limits(self):
+        self.add_gif_person()
+        self.service.gifs.add(-1, "person", "1", "Женя жуёт")
+        for text in ("где Женя?", "как там Женя", "Женя как обычно придёт?", "Женю уволили",
+                     "Женя опять опоздал, только текст"):
+            self.assertIsNone((await self.ask(text)).gif)
+        self.model.ask.return_value = Reply("держись", intent="support")
+        self.assertIsNone((await self.ask("староста загрустил")).gif)
+        self.model.ask.return_value = Reply("ага")
+        reply = await self.ask("староста опять опоздал")
+        self.assertEqual(reply.action, "gif")
+        await self.service.delivered(self.memory, -1, None, 21, reply)
+        self.assertIsNone((await self.ask("Женя опять опоздал")).gif)
+        self.memory.remember(21, "Гойдик", "[гифка: Женя жуёт]", topic=5)
+        self.memory.remember(22, "Лена", "ага", topic=5)
+        self.memory.remember(23, "Олег", "точно", topic=5)
+        self.assertIsNone((await self.ask("староста опять опоздал", topic=5)).gif)
+        self.memory = Conversation()
+        for key, value in (("подколы", "0"), ("гифки", "нет")):
+            self.state.style(-1, 0, key, value)
+            self.assertIsNone((await self.ask("Женя опять опоздал")).gif)
+            self.assertEqual((await self.ask("кинь гифку с Женей")).gif["id"], "person")
+            self.state.style(-1, 0, "подколы", "3")
 
     async def test_gif_shortlist_context_and_emotional_matches(self):
         add = self.service.gifs.add

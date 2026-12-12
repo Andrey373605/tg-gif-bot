@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from goydik.application.cache import MediaIndex
 from goydik.application.library import GifLibrary
 from goydik.application.ports import GoydikError, JokeRepository, LanguageModel, Reply, StateRepository, StorageError
-from goydik.domain.conversation import Conversation, fresh_gifs, question_line
+from goydik.domain.conversation import Conversation, continues_joke, fresh_gifs, gif_subject, question_line
 from goydik.domain.dialogue import PROTECTED, ReplyPlan, intent_for, recurring_phrase, similar, words
 from goydik.domain.gifs import shortlist
 from goydik.domain.memory import SENSITIVE, Recall, allowed_candidate
@@ -58,7 +58,7 @@ class ChatService:
     async def media_choices(self, memory, q, lines, style, intent, feedback, person_patterns=()):
         explicit = intent == "gif"
         if not explicit:
-            if style.gifs == "нет" or intent == "sticker":
+            if style.gifs == "нет" or intent == "sticker" or (person_patterns and not style.tease):
                 return [], False
             interval = {"редко": 8, "обычно": 4, "часто": 2}[style.gifs]
             if style.gifs == "обычно":
@@ -67,7 +67,7 @@ class ChatService:
                 return [], False
 
         try:
-            await self.library.load(q.chat_id, refresh=explicit)
+            await self.library.load(q.chat_id, refresh=explicit or bool(person_patterns))
         except StorageError:
             if str(q.chat_id) not in self.gifs.chats:
                 raise
@@ -77,7 +77,7 @@ class ChatService:
         if not explicit:
             available = [gif for gif in available if feedback.gif_score(gif["uid"]) > -0.3]
         choices = fresh_gifs(available, q.text, lines)
-        if not choices and not explicit:
+        if not choices and not explicit and not person_patterns:
             choices = fresh_gifs(available, q.text, lines[-2:])
         # A mention on someone else's message keeps the GIF request in caller_text.
         query = q.caller_text or q.text
@@ -103,9 +103,15 @@ class ChatService:
             subject = intent_for(q.text)
             if intent == "banter" or subject in {"serious", "support"}:
                 intent = subject
+        gif_context = ""
+        if q.in_group and not q.mentions and intent in {"banter", "laugh", "tease"}:
+            if q.replied and q.note:
+                gif_context = gif_subject(q.text)
+            elif continues_joke(q.caller_text):
+                gif_context = memory.recent_subject(q.message_id, q.topic, q.parent)
         context = await asyncio.to_thread(
             self.jokes.context_details, q.caller_text, q.mentions, q.replied, q.sender,
-            chat_id=q.chat_id, subject=q.text,
+            chat_id=q.chat_id, subject=q.text, gif_context=gif_context,
         )
         target = context.target_id
         if not target and not q.mentions and not context.person:
@@ -114,7 +120,7 @@ class ChatService:
         sender_id = q.sender.telegram_id if q.sender else None
         recall = await asyncio.to_thread(self.state.recall, q.chat_id, target) if self.state else Recall()
         style = recall.style
-        if intent not in PROTECTED and style.blocked(q.text + " " + q.caller_text):
+        if intent not in PROTECTED and style.blocked(f"{q.text} {q.caller_text} {gif_context}"):
             intent = "question"
         safe = intent in PROTECTED
         want_gif = intent == "gif"

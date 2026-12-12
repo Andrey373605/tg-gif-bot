@@ -1,13 +1,36 @@
 """Per-chat memory and selection of GIFs for the next answer."""
-from goydik.domain.dialogue import topics, words
+import re
 from collections import deque
 from dataclasses import dataclass, field
+
+from goydik.domain.dialogue import intent_for, topics, words
+from goydik.domain.feedback import reply_feedback
 
 MAX_INPUT = 2000
 HISTORY_LIMIT = 20
 RECENT_LIMIT = 30
 RECENT_MAX_CHARS = 500
 FRESH_LINES = 5  # GIFs posted in the last few messages aren't sent back
+
+
+def continues_joke(text):
+    phrase = re.sub(r"^/(?:goydik|g)(?:@\w+)?\s*", "", text.strip().lower())
+    if not phrase or intent_for(phrase) == "laugh":
+        return True
+    vote = reply_feedback(phrase)
+    if vote:
+        return vote.score > 0
+    if len(phrase.split()) > 8:
+        return False
+    if re.match(r"(?:(?:ну|а|и|вот|это|же|опять|про|у|с) +)*(?:он|она|него|неё|нее|ему|ей|его|её|ним|ней)\b", phrase):
+        return True
+    return bool(re.fullmatch(r"(?:ну |вот )?(?:опять|классика|да+|жесть|вот это да|хорош|лол)[!., 😂🤣]*", phrase))
+
+
+def gif_subject(text):
+    # Descriptions of incoming media aren't a new discussion about a person.
+    text = re.sub(r"\[(?:гифка|фото)(?:: [^\]]*)?\]", "", text).strip()
+    return text if intent_for(text) in {"banter", "laugh", "tease"} else ""
 
 
 def fresh_gifs(choices, text, recent):
@@ -86,6 +109,21 @@ class Conversation:
         for line in self.recent:
             if line.id == message_id:
                 line.text = line.text.replace(f"[{kind}]", f"[{kind}: {about}]", 1)
+
+    def recent_subject(self, message_id, topic, parent=None):
+        """Follow a short exchange back to its subject, never using author labels."""
+        recent = sorted((line for line in self.recent if line.topic == topic and line.id < message_id),
+                        key=lambda line: line.id, reverse=True)
+        for line in recent[:3]:
+            if parent is not None and line.id != parent:
+                continue
+            parent = line.parent
+            if line.who == "Гойдик":
+                continue
+            text = gif_subject(line.text)
+            if not text or not continues_joke(text):
+                return text
+        return ""
 
     def lines(self, exclude_id, *, topic=None, parent=None, query="", participants=()):
         pool = {line.id: line for line in self.recent if line.topic == topic

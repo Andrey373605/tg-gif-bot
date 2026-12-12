@@ -13,7 +13,7 @@ from goydik.adapters.state import install
 from goydik.application.ports import StorageError
 from goydik.domain.dialogue import topics, words
 from goydik.domain.jokes import (
-    USERNAME, Identity, Profile, build_context, match_identity, match_name,
+    USERNAME, Identity, Profile, build_context, discussion_person, match_identity, match_name,
     name_key, profile_patterns, resolve, username_key, validate_alias, validate_body, validate_priority,
 )
 
@@ -215,7 +215,7 @@ class JokeStore:
     def context(self, text, mentions=(), reply=None, sender=None):
         return self.context_details(text, mentions, reply, sender).text
 
-    def context_details(self, text, mentions=(), reply=None, sender=None, *, chat_id=None, subject=""):
+    def context_details(self, text, mentions=(), reply=None, sender=None, *, chat_id=None, subject="", gif_context=""):
         with self.connection() as db:
             people = self.candidates(db, mentions[0]) if mentions else profiles(db.execute("SELECT * FROM people"))
             identity, person = resolve(people, text, mentions, reply, sender)
@@ -249,9 +249,12 @@ class JokeStore:
                 group.append(f"- #{number} [{priority}/5] {body}")
                 selected.append((number, tags))
         context = build_context(identity, person, personal, common)
-        named = person and (mentions or (identity is not reply and identity is not sender))
+        # A previous subject can guide a GIF without changing whose facts and style we load.
+        named = person if mentions or (identity is not reply and identity is not sender) else None
+        if not named and gif_context and not mentions:
+            named = discussion_person(people, gif_context)
         return replace(context, target_id=target or 0, joke_ids=tuple(n for n, _ in selected), tags=tuple(selected),
-                       person_patterns=profile_patterns(person)[1] if named else ())
+                       person_patterns=profile_patterns(named)[1] if named else ())
 
     @staticmethod
     def topics(db, person_id):

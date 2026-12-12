@@ -52,7 +52,7 @@ class MediaCache(Protocol):
 
 class JokeRepository(Protocol):
     def context_details(self, text: str, mentions: list[Identity], reply: Identity | None,
-                        sender: Identity | None, *, chat_id: int, subject: str) -> JokeContext: ...
+                        sender: Identity | None, *, chat_id: int, subject: str, gif_context: str = "") -> JokeContext: ...
 
 
 class StateRepository(MediaCache, Protocol):
