@@ -3,3 +3,6 @@ __pycache__/
 .env
 *.sqlite3
 *.sqlite3-*
+exports/
+goydik_learning_*.csv
+goydik_learning_*.jsonl

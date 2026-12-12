@@ -1,44 +1,26 @@
-"""Joke topics in SQLite or Turso and deterministic Telegram recipient lookup."""
+"""SQLite and Turso storage for jokes."""
 import json
-import os
 import re
 import sqlite3
+import time
+from dataclasses import replace
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
-from urllib.parse import urlsplit
 
-PEOPLE_FILE = Path(__file__).with_name("people.txt")
-DEFAULT_DB = Path(__file__).with_name("goydik.sqlite3")
-USERNAME = re.compile(r"[a-z0-9_]{5,32}", re.I | re.ASCII)
-MENTION = re.compile(r"(?<![\w@])@[a-z0-9_]{5,32}(?!\w)", re.I)
-DEFAULT_PRIORITY = 3
-MAX_JOKE_LENGTH = 500
+from goydik.adapters.state import install
+from goydik.application.ports import StorageError
+from goydik.domain.dialogue import topics, words
+from goydik.domain.jokes import (
+    USERNAME, Identity, Profile, build_context, match_identity, match_name,
+    name_key, resolve, username_key, validate_alias, validate_body, validate_priority,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+PEOPLE_FILE = ROOT / "people.txt"
+DEFAULT_DB = ROOT / "goydik.sqlite3"
 PAGE_SIZE = 10
-
-
-@dataclass(frozen=True)
-class Identity:
-    name: str
-    username: str | None = None
-    telegram_id: int | None = None
-
-
-@dataclass(frozen=True)
-class JokeContext:
-    text: str
-    person: str | None
-    personal_count: int
-    common_count: int
-
-
-def username_key(username):
-    return username.lstrip("@").lower() if username else None
-
-
-def name_key(text):
-    return " ".join(text.casefold().replace("ё", "е").split())
 
 
 class TursoError(sqlite3.OperationalError):
@@ -75,6 +57,23 @@ def named_row(cursor):
     return next(iter(named_rows(cursor)), None)
 
 
+@lru_cache(maxsize=2048)
+def decode_strings(raw: str) -> tuple[str, ...]:
+    return tuple(json.loads(raw))
+
+
+def profiles(cursor) -> list[Profile]:
+    rows = named_rows(cursor)
+    for row in rows:
+        row["aliases"] = decode_strings(row["aliases"])
+        row["seed_patterns"] = decode_strings(row["seed_patterns"])
+    return rows
+
+
+def profile_by_id(db, person_id):
+    return next(iter(profiles(db.execute("SELECT * FROM people WHERE id = ?", (person_id,)))), None)
+
+
 class JokeStore:
     def __init__(self, path, seed=PEOPLE_FILE, *, turso_url=None, turso_token=None):
         self.path = Path(path) if path is not None else None
@@ -84,13 +83,21 @@ class JokeStore:
 
     @contextmanager
     def connection(self, *, write=False):
+        try:
+            with self._connection(write=write) as db:
+                yield db
+        except sqlite3.Error as error:
+            raise StorageError("Joke database operation failed") from error
+
+    @contextmanager
+    def _connection(self, *, write):
         connection = (TursoConnection(self.turso_url, self.turso_token) if self.turso_url
                       else sqlite3.connect(self.path, timeout=5, isolation_level=None))
         with closing(connection) as db:
-            db.execute("PRAGMA foreign_keys = ON")
             if not write:
                 yield db
                 return
+            db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
@@ -104,11 +111,9 @@ class JokeStore:
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         query = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('people', 'jokes')"
-        with self.connection() as db:
-            if db.execute(query).fetchone()[0] == 2:
-                return
         with self.connection(write=True) as db:
             if db.execute(query).fetchone()[0] == 2:
+                install(db)
                 return
             db.execute("""
                 CREATE TABLE people (
@@ -129,6 +134,7 @@ class JokeStore:
                 )
             """)
             db.execute("CREATE INDEX jokes_by_person ON jokes(person_id, priority DESC, id DESC)")
+            install(db)
             if self.seed is not None:
                 self.import_people(db)
             if self.path is not None:
@@ -162,89 +168,75 @@ class JokeStore:
             db.execute(f"INSERT INTO jokes(person_id, body) VALUES {placeholders}", tuple(chain.from_iterable(batch)))
 
     @staticmethod
-    def by_identity(db, identity):
-        if identity.telegram_id is not None:
-            person = named_row(db.execute("SELECT * FROM people WHERE telegram_id = ?", (identity.telegram_id,)))
-            if person is not None:
-                return person
-        if identity.username:
-            return named_row(db.execute(
-                "SELECT * FROM people WHERE username = ? AND (telegram_id IS NULL OR ? IS NULL OR telegram_id = ?)",
-                (username_key(identity.username), identity.telegram_id, identity.telegram_id),
-            ))
-        return None
-
-    @staticmethod
-    def by_name(db, text, *, exact=False):
-        normalized = name_key(MENTION.sub(" ", text))
-        matches = []
-        for person in named_rows(db.execute("SELECT * FROM people")):
-            aliases = [person["name"], person["username"], *json.loads(person["aliases"])]
-            for alias in aliases:
-                if not alias:
-                    continue
-                key = name_key(alias)
-                match = re.search(rf"(?<!\w){re.escape(key)}(?!\w)", normalized)
-                if match and (not exact or match.group() == normalized):
-                    matches.append((match.start(), -len(key), person["id"], person))
-            if not exact:
-                for pattern in json.loads(person["seed_patterns"]):
-                    try:
-                        match = re.search(rf"(?<!\w)(?:{pattern.replace('ё', 'е')})\w*", normalized)
-                    except re.error:
-                        # A database seeded by an older version can contain malformed patterns.
-                        continue
-                    if match:
-                        matches.append((match.start(), -len(match.group()), person["id"], person))
-        if matches:
-            first = min(match[:2] for match in matches)
-            people = {match[2]: match[3] for match in matches if match[:2] == first}
-            if len(people) == 1:
-                return next(iter(people.values()))
-        return None
-
-    def resolve(self, db, text, mentions, reply, sender):
-        if mentions:
-            identity = mentions[0]
-            return identity, self.by_identity(db, identity)
-        person = self.by_name(db, text)
-        if person is not None:
-            return Identity(person["name"], person["username"], person["telegram_id"]), person
-        identity = reply or sender
-        return identity, self.by_identity(db, identity) if identity else None
+    def candidates(db, identity):
+        return profiles(db.execute(
+            "SELECT * FROM people WHERE telegram_id = ? OR username = ?",
+            (identity.telegram_id, username_key(identity.username)),
+        ))
 
     def context(self, text, mentions=(), reply=None, sender=None):
         return self.context_details(text, mentions, reply, sender).text
 
-    def context_details(self, text, mentions=(), reply=None, sender=None):
+    def context_details(self, text, mentions=(), reply=None, sender=None, *, chat_id=None, subject=""):
         with self.connection() as db:
-            identity, person = self.resolve(db, text, mentions, reply, sender)
-            sections = []
-            label = None
-            if identity:
-                name = person["name"] if person else identity.name
-                handle = f"@{identity.username}" if identity.username else None
-                label = f"{name} ({handle})" if handle and username_key(name) != identity.username else name
-                sections.append(f"Человек, к которому относится сообщение: {label}")
-            personal = self.topics(db, person["id"], 12) if person else []
-            if personal:
-                sections.append("Приколы про этого человека:\n" + "\n".join(personal))
-            common = self.topics(db, None, 8)
-            if common:
-                sections.append("Общие приколы чата:\n" + "\n".join(common))
-        return JokeContext("\n\n".join(sections), label, len(personal), len(common))
+            people = self.candidates(db, mentions[0]) if mentions else profiles(db.execute("SELECT * FROM people"))
+            identity, person = resolve(people, text, mentions, reply, sender)
+            person_id = person["id"] if person else None
+            if chat_id is None:
+                personal, common = self.topics(db, person_id)
+                return build_context(identity, person, personal, common)
+            rows = db.execute("""
+                SELECT j.id,j.person_id,j.body,j.priority,coalesce(s.usage_count,0),
+                       coalesce(s.positive_reactions-s.negative_reactions,0)
+                FROM jokes j LEFT JOIN joke_stats s ON s.chat=? AND s.joke=j.id
+                WHERE (j.person_id=? OR j.person_id IS NULL)
+                  AND (s.last_used_at IS NULL OR s.last_used_at+s.cooldown<=?)
+                ORDER BY j.priority DESC,j.id DESC LIMIT 100
+            """, (chat_id, person_id, int(time.time()))).fetchall()
+        target = (identity.telegram_id if identity else None) or (person["telegram_id"] if person else None)
+        requested = f"{text} {subject}"
+        discussion, keywords = topics(requested), words(requested)
+        candidates = []
+        for number, owner, body, priority, count, score in rows:
+            tags = topics(body)
+            hits = len(keywords & words(body))
+            if tags and not (discussion & tags or hits):
+                continue
+            rank = priority + 4 * len(discussion & tags) + hits + max(-2, min(score, 2)) - min(3, count / 3)
+            candidates.append((rank, number, owner, body, priority, ",".join(sorted(tags))))
+        personal, common, selected = [], [], []
+        for _, number, owner, body, priority, tags in sorted(candidates, reverse=True):
+            group = personal if owner else common
+            if len(group) < (4 if owner else 3):
+                group.append(f"- #{number} [{priority}/5] {body}")
+                selected.append((number, tags))
+        context = build_context(identity, person, personal, common)
+        return replace(context, target_id=target or 0, joke_ids=tuple(n for n, _ in selected), tags=tuple(selected))
 
     @staticmethod
-    def topics(db, person_id, limit):
-        rows = named_rows(db.execute(
-            "SELECT body, priority FROM jokes WHERE person_id IS ? ORDER BY priority DESC, id DESC LIMIT ?",
-            (person_id, limit),
-        ))
-        return [f"- [{row['priority']}/5] {row['body']}" for row in rows]
+    def topics(db, person_id):
+        # Bound each index scan separately, then sort at most 20 rows in one round trip.
+        rows = db.execute("""
+            SELECT * FROM (
+                SELECT person_id, body, priority, id FROM jokes WHERE person_id = ?
+                ORDER BY priority DESC, id DESC LIMIT 12
+            )
+            UNION ALL
+            SELECT * FROM (
+                SELECT person_id, body, priority, id FROM jokes WHERE person_id IS NULL
+                ORDER BY priority DESC, id DESC LIMIT 8
+            )
+            ORDER BY priority DESC, id DESC
+        """, (person_id,)).fetchall()
+        personal, common = [], []
+        for owner, body, priority, _ in rows:
+            target = common if owner is None else personal
+            target.append(f"- [{priority}/5] {body}")
+        return personal, common
 
     def admin_person(self, db, target, *, create=False):
         if isinstance(target, int):
-            person = named_row(db.execute("SELECT * FROM people WHERE id = ?", (target,)))
+            person = profile_by_id(db, target)
             if person is None:
                 raise ValueError("Такого человека пока нет в базе.")
             return person
@@ -253,11 +245,11 @@ class JokeStore:
             if target.startswith("@") and USERNAME.fullmatch(username):
                 target = Identity(target, username)
             else:
-                person = self.by_name(db, target, exact=True)
+                person = match_name(profiles(db.execute("SELECT * FROM people")), target, exact=True)
                 if person is None:
                     raise ValueError("Такого имени нет в базе. Укажи @ник или ответь на сообщение человека.")
                 return person
-        person = self.by_identity(db, target)
+        person = match_identity(self.candidates(db, target), target)
         if not create:
             if person is None:
                 raise ValueError("Такого человека пока нет в базе.")
@@ -281,7 +273,7 @@ class JokeStore:
                     "UPDATE people SET name = ?, username = ?, telegram_id = ? WHERE id = ?",
                     (target.name if person["name"].startswith("@") else person["name"], username, target.telegram_id, person_id),
                 )
-        return named_row(db.execute("SELECT * FROM people WHERE id = ?", (person_id,)))
+        return profile_by_id(db, person_id)
 
     def get_person(self, person_id):
         with self.connection() as db:
@@ -296,7 +288,7 @@ class JokeStore:
         return rows[:PAGE_SIZE], len(rows) > PAGE_SIZE
 
     def add(self, target, body):
-        body = self.validate_body(body)
+        body = validate_body(body)
         with self.connection(write=True) as db:
             person = self.admin_person(db, target, create=True) if target else None
             joke_id = db.execute(
@@ -306,12 +298,10 @@ class JokeStore:
         return joke_id
 
     def add_alias(self, target, alias):
-        alias = " ".join(alias.split())
-        if not alias or len(alias) > 80:
-            raise ValueError("Имя или кличка должны быть от 1 до 80 символов.")
+        alias = validate_alias(alias)
         with self.connection(write=True) as db:
             person = self.admin_person(db, target, create=True)
-            aliases = json.loads(person["aliases"])
+            aliases = person["aliases"]
             if name_key(alias) not in {name_key(value) for value in [person["name"], *aliases]}:
                 db.execute("UPDATE people SET aliases = ? WHERE id = ?", (json.dumps([*aliases, alias]), person["id"]))
 
@@ -340,12 +330,11 @@ class JokeStore:
     def edit(self, joke_id, body):
         with self.connection(write=True) as db:
             return bool(db.execute(
-                "UPDATE jokes SET body = ? WHERE id = ? RETURNING id", (self.validate_body(body), joke_id),
+                "UPDATE jokes SET body = ? WHERE id = ? RETURNING id", (validate_body(body), joke_id),
             ).fetchall())
 
     def set_priority(self, joke_id, priority):
-        if not 1 <= priority <= 5:
-            raise ValueError("Приоритет должен быть от 1 до 5.")
+        validate_priority(priority)
         with self.connection(write=True) as db:
             return bool(db.execute(
                 "UPDATE jokes SET priority = ? WHERE id = ? RETURNING id", (priority, joke_id),
@@ -354,25 +343,3 @@ class JokeStore:
     def delete(self, joke_id):
         with self.connection(write=True) as db:
             return bool(db.execute("DELETE FROM jokes WHERE id = ? RETURNING id", (joke_id,)).fetchall())
-
-    @staticmethod
-    def validate_body(body):
-        body = body.strip()
-        if not body or len(body) > MAX_JOKE_LENGTH:
-            raise ValueError(f"Прикол должен быть от 1 до {MAX_JOKE_LENGTH} символов.")
-        return body
-
-
-def store_from_env():
-    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
-    token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
-    if url or token:
-        if not url or not token:
-            raise ValueError("Set both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN to enable Turso.")
-        address = urlsplit(url)
-        if (address.scheme not in ("libsql", "https") or not address.hostname
-                or address.username is not None or address.query or address.fragment
-                or address.path not in ("", "/")):
-            raise ValueError("TURSO_DATABASE_URL must be a libSQL database URL without embedded credentials.")
-        return JokeStore(None, turso_url=url, turso_token=token)
-    return JokeStore(os.environ.get("GOYDIK_DB_PATH") or DEFAULT_DB)

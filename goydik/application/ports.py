@@ -1,0 +1,153 @@
+"""Contracts consumed by use cases and entry points. Implementations live in adapters."""
+from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple, Protocol
+
+from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking
+from goydik.domain.dialogue import ReplyPlan, Style
+from goydik.domain.memory import Fact, Meme, Recall
+from goydik.domain.history import Entry
+from goydik.domain.routing import Attempt
+from goydik.domain.training import Example
+from goydik.domain.jokes import Identity, JokeContext
+
+
+class StorageError(Exception):
+    """The repository could not perform an operation."""
+
+
+class MetricsRepository(Protocol):
+    def recent_attempts(self) -> list[Attempt]: ...
+    def save_attempts(self, batch: list[Attempt]) -> None: ...
+
+
+class Reports(Protocol):
+    def overview(self, days: int) -> Overview: ...
+    def model_stats(self, days: int, task: str) -> list[ModelStats]: ...
+    def rankings(self, days: int, category: str) -> list[Ranking]: ...
+    def media_stats(self) -> MediaStats: ...
+    def adaptations(self) -> Adaptations: ...
+
+
+class TrainingRepository(Protocol):
+    def rows(self, days=0, rated=False, chat=None): ...
+
+
+class MediaCache(Protocol):
+    def cached(self, chat: int, kind: str, uid: str) -> tuple[str, str, int] | None: ...
+    def cache(self, chat: int, kind: str, uid: str, file_id: str, about: str = "") -> None: ...
+    def evict(self, chat: int, kind: str, uid: str) -> None: ...
+
+
+class JokeRepository(Protocol):
+    def context_details(self, text: str, mentions: list[Identity], reply: Identity | None,
+                        sender: Identity | None, *, chat_id: int, subject: str) -> JokeContext: ...
+
+
+class StateRepository(MediaCache, Protocol):
+    def groups(self) -> list[int]: ...
+    def recall(self, chat: int, owner: int) -> Recall: ...
+    def style(self, chat, owner, key=None, value=None) -> Style: ...
+    def facts(self, chat, owner, page=0) -> list[Fact]: ...
+    def add_fact(self, chat, owner, kind, body) -> int: ...
+    def forget(self, chat, owner, item=None, *, promise=False) -> bool: ...
+    def memes(self, chat, page=0) -> list[Meme]: ...
+    def add_meme(self, chat, name, meaning, when, avoid) -> int: ...
+    def delete_meme(self, chat, item) -> bool: ...
+    def animations(self, chat) -> list[dict]: ...
+    def save_animation(self, chat, gif) -> None: ...
+    def remove_animation(self, chat, uid) -> None: ...
+    def record(self, chat, message, joke, meme, fingerprint, tags, *, action="reply", intent="",
+               tone="", uid="", elapsed_ms=None, retried=False, example: Example | None = None) -> None: ...
+    def vote(self, chat, message, actor, score, *, emojis=None, changed=None, seq=0) -> None: ...
+
+
+class JokeAdminStore(Protocol):
+    def get_person(self, person_id: int) -> dict: ...
+    def list_people(self, *, page: int = 1) -> tuple[list[dict], bool]: ...
+    def add(self, target, body: str) -> int: ...
+    def add_alias(self, target, alias: str) -> None: ...
+    def get(self, joke_id: int) -> dict | None: ...
+    def edit(self, joke_id: int, body: str) -> bool: ...
+    def set_priority(self, joke_id: int, priority: int) -> bool: ...
+    def delete(self, joke_id: int) -> bool: ...
+    def list(self, target=None, *, common=False, page=1) -> tuple[list[dict], bool]: ...
+
+
+class Reply(NamedTuple):
+    text: str  # with a GIF it's the caption, may be empty
+    gif: dict | None = None
+    action: str = "reply"
+    reaction: str = ""
+    sticker: str = ""
+    intent: str = "banter"
+    target_id: int = 0
+    used_joke_ids: tuple[int, ...] = ()
+    topic: str = ""
+    memory_candidate: dict | None = None
+    idea: str = ""
+    lore_id: int = 0
+    tags: str = ""
+    alternatives: tuple[dict, ...] = ()
+    tone: str = ""
+    retried: bool = False
+
+
+class GoydikError(Exception):
+    """Text for the user about why Гойдик didn't answer."""
+
+
+class ModelInfo(Protocol):
+    def model_order(self, task: str) -> list[str]: ...
+
+
+class LanguageModel(Protocol):
+    async def ask(self, author: str, text: str, *, lines: list[str], gifs: list[dict],
+                  note: str | None, want_gif: bool, joke_context: str, plan: ReplyPlan) -> Reply | None: ...
+    async def summarize(self, messages: list[tuple[str, str]]) -> str: ...
+    async def describe_photo(self, data: bytes, mime_type: str, hint: str) -> str: ...
+    async def describe_gif(self, data: bytes, mime_type: str, hint: str) -> str: ...
+
+
+class GroupUnavailable(Exception):
+    """Could not load messages or members."""
+
+
+class IncompleteGroupRoster(Exception):
+    """Telegram returned fewer participants than the group member count."""
+
+
+class GroupPeerUnavailable(GroupUnavailable):
+    """Telethon could not resolve the Bot API chat ID to an MTProto peer."""
+
+
+class RestrictedHistory(Exception):
+    """Telegram did not confirm how far back this member can see."""
+
+
+class GroupHistory(NamedTuple):
+    entries: list[Entry]
+    shared: bool
+    visible_since: datetime | None = None
+    retry_after: int = 0
+
+
+class GroupSource(Protocol):
+    async def members(self, chat_id: int, expected_count: int) -> list[tuple[int, str]]: ...
+    async def recent_messages(self, chat_id: int, *, topic_id: int | None, before: int,
+                              start_at: int | None, author_id: int | None, limit: int) -> GroupHistory: ...
+
+
+class AnimationTooLarge(ValueError):
+    """The decoded animation would exceed the conversion budget."""
+
+
+class LinkError(Exception):
+    """User-facing download or transcoding error."""
+
+
+class MediaProcessor(Protocol):
+    def convert(self, src: Path, out_dir: Path, duration: float, max_side: int, fps: int) -> Path: ...
+    def download(self, url: str, out_dir: Path, *, prefer_video=False, video_only=False) -> Path: ...
+    def is_image(self, path: Path) -> bool: ...
+    def prepare_video(self, src: Path) -> Path: ...

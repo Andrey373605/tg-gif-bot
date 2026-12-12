@@ -3,39 +3,22 @@
 import asyncio
 import logging
 import math
-import os
 import time
-from datetime import datetime
-from typing import NamedTuple
 
 from telethon import TelegramClient, functions, types, utils
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import (
+    ChannelInvalidError, ChannelPrivateError, ChatAdminRequiredError, FloodWaitError, RPCError,
+)
 from telethon.sessions import MemorySession
 
-import briefly
+from goydik.application.ports import (
+    GroupHistory, GroupPeerUnavailable, GroupUnavailable, IncompleteGroupRoster, RestrictedHistory,
+)
+from goydik.domain import history as briefly
 
 log = logging.getLogger(__name__)
 HISTORY_BATCH = 100
 HISTORY_ID_LIMIT = 1000
-
-
-class IncompleteGroupRoster(Exception):
-    """Telegram returned fewer participants than the group member count."""
-
-
-class GroupPeerUnavailable(Exception):
-    """Telethon could not resolve the Bot API chat ID to an MTProto peer."""
-
-
-class RestrictedHistory(Exception):
-    """Telegram did not confirm how far back this member can see."""
-
-
-class GroupHistory(NamedTuple):
-    entries: list[briefly.Entry]
-    shared: bool
-    visible_since: datetime | None = None
-    retry_after: int = 0
 
 
 class TelegramGroupRoster:
@@ -49,18 +32,6 @@ class TelegramGroupRoster:
         self._history_lock = asyncio.Lock()
         self._history_retry_at = 0.0
         self._authorized = False
-
-    @classmethod
-    def from_env(cls, token):
-        api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
-        api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
-        if not api_id and not api_hash:
-            return None
-        if not (api_id.isascii() and api_id.isdecimal() and len(api_id) <= 10
-                and 0 < int(api_id) < 2**31 and api_hash):
-            log.warning("Group mentions are disabled because the Telegram API credentials are incomplete or invalid")
-            return None
-        return cls(token, int(api_id), api_hash)
 
     async def close(self):
         await self._client.disconnect()
@@ -77,9 +48,16 @@ class TelegramGroupRoster:
             raise GroupPeerUnavailable from error
 
     async def members(self, chat_id, expected_count):
-        async with asyncio.timeout(20):
-            peer = await self._peer(chat_id)
-            users = await self._client.get_participants(peer)
+        try:
+            async with asyncio.timeout(20):
+                peer = await self._peer(chat_id)
+                users = await self._client.get_participants(peer)
+        except ChatAdminRequiredError as error:
+            raise IncompleteGroupRoster from error
+        except (ChannelInvalidError, ChannelPrivateError) as error:
+            raise GroupPeerUnavailable from error
+        except (OSError, RPCError) as error:
+            raise GroupUnavailable from error
         if len(users) < expected_count:
             raise IncompleteGroupRoster
         return [(user.id, utils.get_display_name(user).strip() or str(user.id))
@@ -118,6 +96,8 @@ class TelegramGroupRoster:
                 self._history_retry_at = time.monotonic() + retry_after
                 log.warning("Telegram paused /briefly history for %ss in group %s (%s, %s messages fetched)",
                             retry_after, chat_id, type(error.request).__name__, len(entries))
+            except (OSError, RPCError) as error:
+                raise GroupUnavailable from error
 
         entries.sort(key=lambda entry: entry.id)
         return GroupHistory(entries[-limit:], shared, visible_since, retry_after)

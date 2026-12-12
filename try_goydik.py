@@ -11,26 +11,13 @@ The key is taken from GEMINI_API_KEY or from a .env file next to this script
 """
 import asyncio
 import logging
-import os
 import sys
-from pathlib import Path
 
-ENV_FILE = Path(__file__).with_name(".env")
-if ENV_FILE.exists():
-    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and not key.strip().startswith("#"):
-            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+from goydik.application.ports import GoydikError, Reply
+from goydik.config import ENV_FILE, model_from_env, read_env, store_from_env
+from goydik.domain.jokes import Identity
 
-import goydik  # noqa: E402  after .env, so the key is there
-from jokes import Identity, store_from_env
-
-JOKES = store_from_env()
-
-logging.basicConfig(format="  [%(levelname)s %(name)s] %(message)s", level=logging.WARNING)
-logging.getLogger("goydik").setLevel(logging.INFO)  # "answered by <model>": main and fallback differ a lot
-
-# As bot.display_name() shows them
+# Display names as they appear in the Telegram chat
 PEOPLE = {
     "Андрей": "Андрей (@amnadrrteiyn)",
     "Артём": "Артём Стажер (@Blaugranass)",
@@ -85,57 +72,69 @@ DIALOG = [
 ]
 
 
-async def answer(who, text, recent, indent):
+async def answer(model, jokes, who, text, recent, indent):
     """Ask Гойдик and print his answer (and the kind of message, if it isn't banter)."""
     trace = {}
     try:
         username = PEOPLE[who].rpartition("@")[2].removesuffix(")")
-        joke_context = await asyncio.to_thread(JOKES.context, text, sender=Identity(who, username))
-        reply = await goydik.ask([], PEOPLE[who], text, recent=recent, gifs=GIFS, trace=trace,
+        joke_context = await asyncio.to_thread(jokes.context, text, sender=Identity(who, username))
+        reply = await model.ask(PEOPLE[who], text, lines=recent, gifs=GIFS, trace=trace,
                                  joke_context=joke_context)
-    except goydik.GoydikError as e:
-        reply = goydik.Reply(f"(ошибка: {e})")
+    except GoydikError as e:
+        reply = Reply(f"(ошибка: {e})")
     if trace.get("mood"):
         kind = f"{trace['kind']}; " if trace.get("kind") != "banter" else ""
         print(f"{indent}  ({kind}настрой: {trace['mood'].split(':')[0]})")
     if reply is None:
         said = "(промолчал)"
+    elif reply.reaction:
+        said = f"[реакция {reply.reaction}]"
+    elif reply.sticker:
+        said = "[стикер]"
     else:
         said = f"[гифка: {reply.gif['about']}] {reply.text}".strip() if reply.gif else reply.text
     print(f"{indent}Гойдик: {said}")
     return said
 
 
-async def single(n, who, text):
+async def single(model, jokes, n, who, text):
     print(f"{n}. {who}: {text}")
-    await answer(who, text, [], "   ")
+    await answer(model, jokes, who, text, [], "   ")
     print()
 
 
-async def dialog():
+async def dialog(model, jokes):
     print("Диалог в группе:")
     recent = []
     for who, text in DIALOG:
         print(f"   {who}: {text}")
-        reply = await answer(who, text, list(recent), "   ")
+        reply = await answer(model, jokes, who, text, list(recent), "   ")
         recent += [f"{PEOPLE[who]}: {text}", f"Гойдик: {reply}"]
         await asyncio.sleep(PAUSE)
     print()
 
 
 async def main(args):
-    if not goydik.enabled():
+    env = read_env()
+    if not env.get("GEMINI_API_KEY"):
         sys.exit(f"Нет GEMINI_API_KEY: задай переменную окружения или положи её в {ENV_FILE}")
-    await asyncio.to_thread(JOKES.initialize)
-    if args != ["dialog"]:
-        picked = {int(a) for a in args if a.isdigit()}
-        for n, (who, text) in enumerate(CASES, 1):
-            if not picked or n in picked:
-                await single(n, who, text)
-                await asyncio.sleep(PAUSE)
-    if not args or "dialog" in args:
-        await dialog()
+    jokes = store_from_env(env)
+    await asyncio.to_thread(jokes.initialize)
+    model = model_from_env(env)
+    try:
+        if args != ["dialog"]:
+            picked = {int(a) for a in args if a.isdigit()}
+            for n, (who, text) in enumerate(CASES, 1):
+                if not picked or n in picked:
+                    await single(model, jokes, n, who, text)
+                    await asyncio.sleep(PAUSE)
+        if not args or "dialog" in args:
+            await dialog(model, jokes)
+    finally:
+        await model.close()
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="  [%(levelname)s %(name)s] %(message)s", level=logging.WARNING)
+    logging.getLogger("goydik").setLevel(logging.INFO)
     asyncio.run(main(sys.argv[1:]))

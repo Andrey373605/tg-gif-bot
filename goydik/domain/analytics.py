@@ -1,0 +1,53 @@
+"""Aggregate read models used by the Telegram admin views."""
+from dataclasses import dataclass
+from typing import NamedTuple
+
+
+class ModelStats(NamedTuple):
+    model: str
+    attempts: int
+    ok: int
+    errors: int
+    timeouts: int
+    throttled: int
+    cancelled: int
+    blocked: int
+    fallback: int
+    parallel: int
+    median: int | None
+    p95: int | None
+
+
+class Ranking(NamedTuple):
+    label: str
+    uses: int
+    positive: int
+    negative: int
+    rated: int
+
+
+@dataclass(frozen=True)
+class Overview:
+    chats: int
+    actions: dict[str, int]
+    intents: dict[str, int]
+    positive: int
+    negative: int
+    rated: int
+    elapsed_ms: int | None
+    retries: int
+
+
+class MediaStats(NamedTuple):
+    gifs: int
+    described: int
+    converted: int
+    photos: int
+
+
+class Adaptations(NamedTuple):
+    tones_up: int
+    tones_down: int
+    faster: int
+    slower: int
+    suppressed: int

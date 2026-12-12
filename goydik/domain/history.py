@@ -1,6 +1,5 @@
 """Bounded group history and message selection for /briefly."""
 
-import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -25,9 +24,7 @@ class History:
     def __init__(self):
         self.messages: dict[int, Entry] = {}
         self.checkpoints: OrderedDict[tuple[int | None, int], int] = OrderedDict()
-        self.in_progress: set[tuple[int | None, int | None]] = set()
         self.backfilled_topics: set[int | None] = set()
-        self.backfill_lock = asyncio.Lock()
 
     def record(self, entry, *, edited=False):
         if edited and entry.id not in self.messages:

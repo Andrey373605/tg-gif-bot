@@ -16,6 +16,8 @@ import httpx
 import yt_dlp
 from imageio_ffmpeg import get_ffmpeg_exe
 
+from goydik.application.ports import LinkError
+
 MAX_BYTES = 50 * 1024 * 1024
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
@@ -25,10 +27,6 @@ EXT_BY_TYPE = {
 }
 META_RE = re.compile(r"<meta\s[^>]*>", re.I)
 ATTR_RE = re.compile(r'(\w[\w:-]*)\s*=\s*"([^"]*)"|(\w[\w:-]*)\s*=\s*\'([^\']*)\'')
-
-
-class LinkError(Exception):
-    """Message for the user about why the link didn't work."""
 
 
 def is_image(path):
@@ -65,6 +63,10 @@ def via_ytdlp(url, out_dir, *, prefer_video=False):
         # Video-only stream is enough for a GIF, so no ffmpeg merge is needed
         "format": "bv*[height<=720]/b[height<=720]/bv*/b",
         "max_filesize": MAX_BYTES,
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "match_filter": yt_dlp.utils.match_filter_func("!is_live"),
         "noplaylist": True,
         "playlist_items": "1",
         "quiet": True,
@@ -80,7 +82,6 @@ def via_ytdlp(url, out_dir, *, prefer_video=False):
             ),
             "ffmpeg_location": get_ffmpeg_exe(),
             "merge_output_format": "mp4",
-            "socket_timeout": 15,
         })
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -124,6 +125,9 @@ def fetch(client, url, out_dir, depth=0, *, video_only=False, redirects=0):
         r.raise_for_status()
         ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
         if ctype in EXT_BY_TYPE and (not video_only or ctype.startswith("video/")):
+            length = r.headers.get("content-length", "")
+            if length.isdecimal() and int(length) > MAX_BYTES:
+                raise LinkError("Файл по ссылке больше 50 МБ.")
             dst = out_dir / ("link" + EXT_BY_TYPE[ctype])
             size = 0
             with dst.open("wb") as f:
@@ -163,6 +167,8 @@ def download(url, out_dir, *, prefer_video=False, video_only=False):
     try:
         path = via_ytdlp(url, out_dir, prefer_video=prefer_video)
         if path and (not video_only or not is_image(path)):
+            if path.stat().st_size > MAX_BYTES:
+                raise LinkError("Файл по ссылке больше 50 МБ.")
             return path
     except yt_dlp.utils.DownloadError:
         pass  # not a video yt-dlp understands, try the page itself
@@ -185,7 +191,8 @@ def prepare_video(src):
     try:
         subprocess.run([
             get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
-            "-i", str(src), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
+            "-threads", "2", "-i", str(src), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
+            "-threads", "2",
             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-preset", "veryfast",
             "-c:a", "aac", "-movflags", "+faststart", str(dst),
         ], check=True, timeout=120, capture_output=True)

@@ -1,0 +1,211 @@
+"""Answer a message using only domain data and injected dependencies."""
+import asyncio
+import logging
+import time
+from hashlib import sha256
+from dataclasses import dataclass, field
+
+from goydik.application.cache import MediaIndex
+from goydik.application.library import GifLibrary
+from goydik.application.ports import GoydikError, JokeRepository, LanguageModel, Reply, StateRepository, StorageError
+from goydik.domain.conversation import Conversation, fresh_gifs, question_line
+from goydik.domain.dialogue import PROTECTED, ReplyPlan, gif_rank, intent_for, recurring_phrase, similar, words
+from goydik.domain.memory import SENSITIVE, Recall, allowed_candidate
+from goydik.domain.jokes import Identity
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Question:
+    chat_id: int
+    message_id: int
+    in_group: bool
+    author: str
+    text: str
+    note: str | None
+    caller_text: str
+    mentions: list[Identity]
+    replied: Identity | None
+    sender: Identity | None
+    topic: int | None = None
+    parent: int | None = None
+
+
+def fingerprint(idea):
+    normalized = " ".join(sorted(words(idea))) or idea.strip().casefold()
+    return sha256(normalized.encode()).hexdigest() if normalized else ""
+
+
+@dataclass
+class ChatService:
+    model: LanguageModel
+    jokes: JokeRepository
+    state: StateRepository | None = None
+    library: GifLibrary = field(default_factory=lambda: GifLibrary(None))
+    index: MediaIndex | None = None
+
+    def __post_init__(self):
+        if self.index is None:
+            self.index = MediaIndex(self.state)
+
+    @property
+    def gifs(self):
+        return self.library.gifs
+
+    async def media_choices(self, memory, q, lines, style, intent, feedback):
+        explicit = intent == "gif"
+        if not explicit:
+            if style.gifs == "нет" or intent == "sticker":
+                return [], False
+            interval = {"редко": 8, "обычно": 4, "часто": 2}[style.gifs]
+            if style.gifs == "обычно":
+                interval = feedback.gif_interval(intent, interval)
+            if memory.since_gif.get(q.topic, interval) < interval - 1:
+                return [], False
+
+        await self.library.load(q.chat_id)
+        available = [gif for gif in reversed(self.gifs.choices(q.chat_id)) if not style.blocked(gif["about"])]
+        if not explicit:
+            available = [gif for gif in available if feedback.gif_score(gif["uid"]) > -0.3]
+        choices = fresh_gifs(available, q.text, lines)
+        if not choices:
+            # Small collections can be reused after the pause. Don't mirror the incoming GIF.
+            choices = available if explicit else fresh_gifs(available, q.text, lines[-2:])
+        choices.sort(key=lambda g: (gif_rank(g, q.text, intent), feedback.gif_score(g["uid"])), reverse=True)
+        match = choices and (gif_rank(choices[0], q.text, intent) > 0 or intent == "laugh")
+        return choices, bool(explicit or match)
+
+    async def answer(self, memory: Conversation, q: Question) -> Reply | None:
+        intent = intent_for(q.caller_text or q.text)
+        if intent == "bait":
+            memory.forget(q.message_id)
+            return None
+        if q.note:
+            subject = intent_for(q.text)
+            if intent == "banter" or subject in {"serious", "support"}:
+                intent = subject
+        context = await asyncio.to_thread(
+            self.jokes.context_details, q.caller_text, q.mentions, q.replied, q.sender,
+            chat_id=q.chat_id, subject=q.text,
+        )
+        target = context.target_id
+        if not target and not q.mentions and not context.person:
+            person = q.replied or q.sender
+            target = person.telegram_id if person else 0
+        sender_id = q.sender.telegram_id if q.sender else None
+        recall = await asyncio.to_thread(self.state.recall, q.chat_id, target) if self.state else Recall()
+        style = recall.style
+        if intent not in PROTECTED and style.blocked(q.text + " " + q.caller_text):
+            intent = "question"
+        safe = intent in PROTECTED
+        want_gif = intent == "gif"
+        lines = list(memory.private)
+        choices, stickers, prefer = [], [], False
+        if q.in_group:
+            lines = memory.lines(q.message_id, topic=q.topic, parent=q.parent, query=q.text + " " + q.caller_text,
+                                 participants={i for i in (sender_id, target) if i})
+            if not safe:
+                stickers = memory.stickers(q.topic, q.message_id)
+                choices, prefer = await self.media_choices(memory, q, lines, style, intent, recall.feedback)
+
+        if want_gif and not choices:
+            return Reply("Пока нет подходящих гифок. Кинь одну в чат, и я смогу её использовать." if q.in_group
+                         else "Я собираю гифки только в группах.", intent="gif")
+        can_suggest = bool(sender_id and not q.replied and not SENSITIVE.search(q.text))
+        use_jokes = not safe and style.tease > 0 and not style.blocked(context.text)
+        plan = ReplyPlan(
+            intent=intent, target_id=target, style=style, stickers=stickers, feedback=recall.feedback,
+            joke_ids=context.joke_ids if use_jokes else (),
+            memories=recall.relevant(q.text) if intent not in {"serious", "technical"} else [],
+            lore={} if safe else recall.vocabulary(q.text, int(time.time())),
+            previous=list(memory.ideas.get(q.topic, ())), group=q.in_group, prefer_gif=prefer,
+            suggest=can_suggest and target == sender_id and style.suggestions and (not safe or intent == "support"),
+            suggest_lore=can_suggest and not safe and q.in_group and recurring_phrase(q.text, lines),
+        )
+
+        async def generate():
+            try:
+                reply = await self.model.ask(
+                    q.author, q.text, lines=lines, gifs=choices, note=q.note, want_gif=want_gif,
+                    joke_context=context.text if use_jokes else "", plan=plan,
+                )
+            except GoydikError:
+                if not want_gif:
+                    raise
+                reply = Reply("")
+            return select_format(reply, plan, choices) if reply is not None else None
+
+        def repeated(reply):
+            if not reply or not reply.idea or safe:
+                return False
+            return fingerprint(reply.idea) in recall.fingerprints or any(
+                similar(reply.idea, old) for old in plan.previous
+            )
+
+        reply = await generate()
+        retried = repeated(reply)
+        if retried:
+            plan.previous.append(reply.idea)
+            reply = await generate()
+            if repeated(reply):
+                reply = Reply("понял", action="reaction", reaction="👍") if q.in_group else Reply("понял")
+        if reply is None:
+            memory.forget(q.message_id)
+            return None
+        if not q.in_group:
+            memory.exchange(question_line(q.author, q.text, q.note), reply.text)
+        used = tuple(i for i in reply.used_joke_ids if i in plan.joke_ids)[:1]
+        return reply._replace(
+            retried=retried, intent=plan.intent,
+            used_joke_ids=used, tags=dict(context.tags).get(used[0], "") if used else "",
+            lore_id=reply.lore_id if reply.lore_id in plan.lore else 0,
+            memory_candidate=allowed_candidate(plan, reply.memory_candidate),
+        )
+
+    async def delivered(self, memory, chat, topic, message, reply, elapsed_ms=None, example=None):
+        memory.delivered(topic, reply.gif, reply.idea)
+        await self.record(chat, message, reply, elapsed_ms, example)
+
+    async def record(self, chat, message, reply, elapsed_ms, example=None):
+        if not self.state:
+            return
+        try:
+            await asyncio.to_thread(
+                self.state.record, chat, message, next(iter(reply.used_joke_ids), None),
+                reply.lore_id, fingerprint(reply.idea), reply.tags, action=reply.action, intent=reply.intent,
+                tone=reply.tone, uid=reply.gif["uid"] if reply.gif else "",
+                elapsed_ms=elapsed_ms, retried=reply.retried, example=example,
+            )
+        except StorageError:
+            log.warning("Could not save response metadata")
+
+    async def describe_gif(self, chat_id, file_id, uid, size, mime_type, hint, download):
+        return await self.library.describe(self.model, chat_id, file_id, uid, size, mime_type, hint, download)
+
+    async def describe_photo(self, chat_id, file_id, uid, hint, download):
+        # A caption is already in the current message. Keep it out of persistent metadata.
+        async with self.library.lock_for("photo", chat_id, uid):
+            saved = await self.index.get(chat_id, "photo", uid)
+            if saved:
+                stored_id, about = saved
+                if stored_id != file_id:
+                    await self.index.put(chat_id, "photo", uid, file_id, about)
+                return about
+            about = await self.model.describe_photo(await download(file_id), "image/jpeg", "")
+            if not SENSITIVE.search(about):
+                await self.index.put(chat_id, "photo", uid, file_id, about)
+            return about
+
+
+def select_format(reply, plan, choices):
+    if plan.intent == "gif":
+        selected = reply.gif if reply.gif in choices else choices[0]
+        alternatives = tuple(item for item in choices if item["uid"] != selected["uid"])[:2]
+        return Reply(reply.text if reply.gif == selected else "", selected, action="gif", intent="gif",
+                     alternatives=alternatives)
+    if plan.intent == "sticker" and plan.stickers:
+        return Reply("", sticker=reply.sticker or plan.stickers[-1]["id"], action="sticker")
+    if plan.prefer_gif and choices and not reply.gif and reply.intent not in PROTECTED:
+        return Reply("", choices[0], action="gif", intent=plan.intent, memory_candidate=reply.memory_candidate)
+    return reply

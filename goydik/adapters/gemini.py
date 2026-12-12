@@ -1,0 +1,372 @@
+"""Gemini prompts, structured response parsing and per-client model fallback."""
+import asyncio
+import json
+import logging
+import re
+import time
+from base64 import b64encode
+
+import httpx
+
+from goydik.adapters.prompts import ACTIONS, ANSWER_SCHEMA, Prompts
+from goydik.domain.dialogue import INTENTS, PROTECTED, REACTIONS, ReplyPlan, intent_for
+from goydik.application.metrics import ModelMetrics
+from goydik.application.ports import GoydikError, Reply
+from goydik.domain.conversation import question_line
+from goydik.domain.memory import allowed_candidate
+
+log = logging.getLogger(__name__)
+
+API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+PRIMARY_MODEL = "gemini-4-hydrogen"
+DEFAULT_FALLBACK = "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
+# Overloaded (503), internal error (500) or this model's free quota is over (429):
+# another model may still answer
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RECENT_OWN = 4  # Гойдик's last answers quoted back to him as "already used"
+MAX_REPLY = 4000  # Telegram limit is 4096
+
+DESCRIBE_SCHEMA = {"type": "OBJECT", "properties": {"about": {"type": "STRING"}}, "required": ["about"]}
+SUMMARY_SCHEMA = {"type": "OBJECT", "properties": {"summary": {"type": "STRING"}}, "required": ["summary"]}
+BLOCKED = "не-не, про это я даже бухой говорить не буду 🙅"
+TIRED = "гойдик перебрал, дай ему минутку отдышаться 🥴"
+BROKEN = "гойдик упал под стол, попробуй чуть позже 😵"
+SLOW = "гойдик задумался и уснул прямо за столом 😴 спроси ещё раз"
+
+TIMEOUT = 45  # seconds per request
+HEDGE_AFTER = 12  # no answer by then: ask the next model too and take whichever answers first
+BUSY_FOR = 300  # an overloaded model goes to the back of the queue for this many seconds
+DAILY_QUOTA_PAUSE = 3600  # out of free requests for today: re-check the model hourly
+THINKING_LEVEL = "low"  # keeps chat replies and media descriptions quick
+
+
+class TryNext(Exception):
+    """This model can't answer right now, another one may."""
+
+    def __init__(self, user_text, outcome="invalid"):
+        self.outcome = outcome
+        super().__init__(user_text)
+        self.user_text = user_text
+
+
+class Gemini:
+    def __init__(self, api_key, preferred="", fallbacks=DEFAULT_FALLBACK, *, transport=None, metrics=None):
+        self.metrics = metrics or ModelMetrics()
+        models = [PRIMARY_MODEL, preferred, *fallbacks.split(",")]
+        self.models = tuple(dict.fromkeys(m.strip() for m in models if m.strip()))
+        self.busy_until = {}
+        self.prompts = Prompts()
+        self.client = httpx.AsyncClient(
+            timeout=TIMEOUT, transport=transport, headers={"x-goog-api-key": api_key},
+            limits=httpx.Limits(keepalive_expiry=60, max_keepalive_connections=8),
+        )
+
+    async def close(self):
+        await self.client.aclose()
+        await self.metrics.close()
+
+    async def ask(self, author, text, *, lines=(), gifs=(), note=None, want_gif=False, joke_context="",
+                  trace=None, plan=None):
+        plan = plan or ReplyPlan(intent="gif" if want_gif else intent_for(text), prefer_gif=want_gif)
+        if plan.intent in PROTECTED:
+            gifs, joke_context = [], ""
+        system, payload, mood = self.prompts.compose(
+            question_line(author, text, note), lines, gifs, own_answers(lines), joke_context, plan,
+        )
+        body = request_body(system, payload, ANSWER_SCHEMA, temperature=0.35 if plan.intent in PROTECTED else 1.05)
+        answer = await self.generate(body, answer_parser(plan, gifs))
+        if answer and answer.action == "reply" and answer.intent not in PROTECTED and plan.intent not in PROTECTED:
+            answer = answer._replace(tone=mood)
+        if trace is not None:
+            trace.update(kind=answer.intent if answer else "bait", mood=mood)
+        return answer
+
+    async def summarize(self, messages):
+        transcript = [{"author": author, "text": text} for author, text in messages]
+        body = request_body(self.prompts.parts["summary"], json.dumps(transcript, ensure_ascii=False), SUMMARY_SCHEMA, temperature=0.2)
+        return await self.generate(body, parse_summary, task="summary")
+
+    async def describe_gif(self, data, mime_type, hint=""):
+        """A short description of a GIF (its video bytes) for picking it as a reaction later.
+        `hint`: what's known besides the picture, like its caption or file name."""
+        return await self._describe("gif", data, mime_type, hint)
+
+    async def describe_photo(self, data, mime_type="image/jpeg", hint=""):
+        """What's on a picture sent to Гойдик, text on it included (screenshots, memes)."""
+        return await self._describe("photo", data, mime_type, hint)
+
+    async def _describe(self, task, data, mime_type, hint):
+        prompt = self.prompts.parts[task]
+        content = [
+            {"inline_data": {"mime_type": mime_type, "data": b64encode(data).decode()}},
+            {"text": hint or "(без подписи)"},
+        ]
+        body = request_body(prompt, content, DESCRIBE_SCHEMA, temperature=0.2)
+        return await self.generate(body, parse_about, task=task)
+
+    def model_order(self, task):
+        now = time.monotonic()
+        busy = {model for model, until in self.busy_until.items() if until > now}
+        return self.metrics.order(self.models, task, busy)
+
+    async def generate(self, body, parse, *, task="reply"):
+        """Ask models[0]; if it fails, or is silent for HEDGE_AFTER seconds, ask the next one too.
+        The first proper answer wins, the rest are cancelled."""
+        queue = self.model_order(task)
+        running = set()
+        error = BROKEN
+
+        def start_next():
+            model = queue.pop(0)
+            # Only generationConfig is modified by model-specific retries.
+            request = {**body, "generationConfig": body["generationConfig"].copy()}
+            running.add(asyncio.create_task(self._measured(model, request, parse, task, bool(running))))
+
+        start_next()
+        try:
+            while running:
+                wait = HEDGE_AFTER if queue else None
+                done, _ = await asyncio.wait(running, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    start_next()  # current model is taking too long, don't just wait for it
+                    continue
+                for completed in done:
+                    running.discard(completed)
+                    try:
+                        return completed.result()
+                    except TryNext as e:
+                        error = e.user_text
+                        if queue and not running:
+                            start_next()
+            raise GoydikError(error)
+        finally:
+            for pending in running:
+                pending.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+
+    async def _measured(self, model, body, parse, task, parallel):
+        started = time.monotonic()
+        outcome = "error"
+        try:
+            result = await self._attempt(model, body, parse)
+            outcome = "ok"
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except TryNext as error:
+            outcome = error.outcome
+            raise
+        except GoydikError as error:
+            outcome = "blocked" if str(error) == BLOCKED else "error"
+            raise
+        finally:
+            elapsed = round(1000 * (time.monotonic() - started))
+            self.metrics.observe(task, model, elapsed, outcome, model != self.models[0], parallel)
+
+    async def _attempt(self, model, body, parse):
+        """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""
+        url = API_URL.format(model=model)
+        if model == PRIMARY_MODEL:
+            body["generationConfig"].pop("temperature", None)  # Hydrogen uses its own sampling settings
+        started = time.monotonic()
+        try:
+            r = await self.client.post(url, json=body)
+            if r.status_code == 400 and "thinking" in r.text.lower():
+                # This model doesn't know the level: ask with its defaults
+                log.warning("model %s rejected thinkingLevel=%s, retrying without it", model, THINKING_LEVEL)
+                body["generationConfig"].pop("thinkingConfig", None)
+                r = await self.client.post(url, json=body)
+        except httpx.TimeoutException:
+            log.warning("gemini (model %s) didn't answer in %ss", model, TIMEOUT)
+            self.busy_until[model] = time.monotonic() + BUSY_FOR
+            raise TryNext(SLOW, "timeout")
+        except httpx.TransportError as e:
+            log.warning("gemini (model %s) connection failed: %r", model, e)
+            raise TryNext(BROKEN, "network")
+
+        if r.status_code in RETRY_STATUSES:
+            reason, wait = error_info(r)
+            pause = max(BUSY_FOR, wait or 0)
+            self.busy_until[model] = time.monotonic() + pause
+            log.warning("gemini %s (model %s), asking it last for %ds: %s", r.status_code, model, pause, reason)
+            raise TryNext(TIRED, str(r.status_code))
+        if r.status_code == 404:
+            log.error("gemini 404, no model %s: %s", model, error_info(r)[0])
+            self.busy_until[model] = time.monotonic() + BUSY_FOR
+            raise TryNext(BROKEN, "404")
+        if r.status_code != 200:
+            # 400 "User location is not supported" and the like: another model won't help
+            log.error("gemini %s (model %s): %s", r.status_code, model, error_info(r)[0])
+            raise GoydikError(BROKEN)
+        try:
+            data = r.json()
+        except ValueError:
+            raise TryNext(BROKEN) from None
+        if not isinstance(data, dict):
+            raise TryNext(BROKEN)
+        answer = parse(data)
+        log.info("answered by %s in %.1fs", model, time.monotonic() - started)
+        return answer
+
+
+def parse_summary(data):
+    summary = json_reply(data).get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise TryNext(BROKEN)
+    return summary.strip()[:1600]
+
+
+def answer_parser(plan, gifs):
+    """Only allow IDs offered in this turn. Never take Telegram file IDs from model output."""
+    def parse(data):
+        answer = json_reply(data)
+        def string(key):
+            value = answer.get(key)
+            return value.strip() if isinstance(value, str) else ""
+
+        def number(key):
+            value = answer.get(key)
+            return value if type(value) is int else 0
+
+        intent = string("intent") or string("kind")
+        if intent not in INTENTS or plan.intent in PROTECTED or plan.intent in {"gif", "sticker"}:
+            intent = plan.intent
+        if intent == "bait":
+            return None
+        if number("target_id") not in (0, plan.target_id):
+            raise TryNext(BROKEN)
+        action = string("action") or ("gif" if number("gif") else "reply")
+        if intent in PROTECTED or action not in ACTIONS:
+            action = "reply"
+        if action == "silence":
+            if plan.intent == "laugh":
+                return None
+            action = "reply"
+        text = string("text")[:MAX_REPLY]
+        if intent not in {"technical", "question"}:
+            text = tidy(text)
+        gif_id = number("gif_id") or number("gif")
+        sticker_id = number("sticker_id")
+        gif = gifs[gif_id - 1] if action == "gif" and 1 <= gif_id <= len(gifs) else None
+        sticker = ""
+        if action == "sticker" and 1 <= sticker_id <= len(plan.stickers):
+            sticker = plan.stickers[sticker_id - 1]["id"]
+        reaction = string("reaction") if action == "reaction" and string("reaction") in REACTIONS else ""
+        if not (gif or sticker or reaction):
+            action = "reply"
+            if not text:
+                raise TryNext(BROKEN)
+        ids = answer.get("used_joke_ids")
+        used = tuple(n for n in ids if type(n) is int and n in plan.joke_ids)[:1] if isinstance(ids, list) else ()
+        candidate = allowed_candidate(plan, answer.get("memory_candidate"))
+        lore_id = number("lore_id")
+        return Reply(
+            text=text, gif=gif, action=action, sticker=sticker, reaction=reaction, intent=intent,
+            target_id=plan.target_id, used_joke_ids=used if intent not in PROTECTED else (),
+            topic=string("topic")[:60], memory_candidate=candidate,
+            idea=string("idea")[:90] if intent not in PROTECTED else "",
+            lore_id=lore_id if lore_id in plan.lore and intent not in PROTECTED else 0,
+        )
+    return parse
+
+
+def parse_about(data):
+    about = str(json_reply(data).get("about") or "").strip().rstrip(".")
+    if not about:
+        raise TryNext(BROKEN)
+    return about[:300]
+
+
+def own_answers(lines):
+    """Гойдик's last answers among the chat lines."""
+    return [line.split(": ", 1)[1] for line in lines if line.startswith("Гойдик: ")][-RECENT_OWN:]
+
+
+def request_body(system, content, schema, temperature):
+    """`content`: the user's text, or a list of parts (text, a video...)."""
+    parts = [{"text": content}] if isinstance(content, str) else content
+    return {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": 4096,
+            # JSON keeps the model's reasoning out of the chat: only the "text" field is sent
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "thinkingConfig": {"thinkingLevel": THINKING_LEVEL},
+        },
+        # Friendly swearing sometimes trips the default harassment filter
+        "safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"}],
+    }
+
+
+def reply_text(data):
+    if (data.get("promptFeedback") or {}).get("blockReason"):
+        raise GoydikError(BLOCKED)
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise GoydikError(BLOCKED)
+    cand = candidates[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    # Thinking models may return their reasoning as parts marked "thought"
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if not text:
+        if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+            raise GoydikError(BLOCKED)
+        log.warning("empty answer, finishReason=%s", cand.get("finishReason"))
+        raise TryNext(BROKEN)
+    return text
+
+
+def json_reply(data):
+    text = reply_text(data)
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        reply = None
+    if not isinstance(reply, dict):
+        log.warning("answer is not a JSON object")
+        raise TryNext(BROKEN)
+    return reply
+
+
+def tidy(text):
+    """Chat style the models sometimes forget: quotes around, a signature, a final period,
+    a GIF's description copied into its caption."""
+    text = re.sub(r"^\[гифка[^\]]*\]", "", text.strip()).strip()
+    if text.endswith(".") and not text.endswith(".."):
+        text = text[:-1]
+    if len(text) > 1 and text[0] in "«\"" and text[-1] in "»\"":
+        text = text[1:-1].strip()
+    if text.lower().startswith("гойдик:"):
+        text = text.split(":", 1)[1].strip()
+    return text[:MAX_REPLY]
+
+
+def error_info(r):
+    """(one-line reason, seconds Google asks to wait or None) from a Gemini error response."""
+    try:
+        err = r.json().get("error") or {}
+    except ValueError:
+        return r.text[:200].replace("\n", " "), None
+    reason = (err.get("message") or "").split("\n")[0][:200]
+    wait, daily = None, False
+    for detail in err.get("details") or []:
+        kind = detail.get("@type", "")
+        if kind.endswith("RetryInfo"):
+            try:
+                wait = float(detail.get("retryDelay", "").rstrip("s"))
+            except ValueError:
+                pass
+        if kind.endswith("QuotaFailure"):
+            quotas = [v.get("quotaId", "") for v in detail.get("violations") or []]
+            reason += f" [{', '.join(quotas)}]"
+            daily = daily or any("PerDay" in q for q in quotas)
+    if daily:
+        # Daily free quota is over: no point asking this model again soon,
+        # whatever retryDelay says
+        wait = max(wait or 0, DAILY_QUOTA_PAUSE)
+    return reason, wait

@@ -1,0 +1,237 @@
+import asyncio
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from goydik.adapters.database import JokeStore
+from goydik.adapters.gemini import answer_parser, TryNext
+from goydik.adapters.prompts import Prompts
+from goydik.adapters.state import StateStore
+from goydik.application.chat import ChatService, Question
+from goydik.application.library import GifLibrary
+from goydik.application.ports import GoydikError, Reply
+from goydik.domain.conversation import Conversation
+from goydik.domain.dialogue import ReplyPlan, intent_for
+from goydik.domain.jokes import Identity
+from goydik.domain.memory import DAY
+
+
+class DialogueTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = JokeStore(Path(tmp.name) / "test.sqlite3", seed=None)
+        self.db.initialize()
+        self.now = int(time.time())
+        self.state = StateStore(self.db, lambda: self.now)
+        self.model = AsyncMock()
+        self.model.ask.return_value = Reply("конечно")
+        self.memory = Conversation()
+        self.sender = Identity("Олег", "first_user", 1)
+        self.service = ChatService(self.model, self.db, self.state, GifLibrary(self.state))
+
+    async def ask(self, text, topic=None, replied=None):
+        q = Question(-1, 100, True, "Олег", text, None, text, [], replied, self.sender, topic=topic)
+        return await self.service.answer(self.memory, q)
+
+    def test_existing_database_upgrade_via_libsql_adapter(self):
+        path = self.db.path.with_name("old.sqlite3")
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, username TEXT);
+                CREATE TABLE jokes(id INTEGER PRIMARY KEY, person_id INTEGER, body TEXT, priority INTEGER);
+                INSERT INTO jokes VALUES(36, NULL, 'прежний прикол', 4);
+            """)
+        db.close()
+        libsql = Mock()
+        libsql.connect.side_effect = lambda **kwargs: sqlite3.connect(path, isolation_level=None)
+        with patch.dict("sys.modules", libsql=libsql):
+            remote = JokeStore(None, seed=None, turso_url="libsql://mock", turso_token="test")
+            remote.initialize()
+            state = StateStore(remote)
+            state.add_fact(-1, 1, "интерес", "музыка")
+            state.save_animation(-1, dict(id="file", uid="unique", about="шок"))
+            remote.initialize()
+            self.assertEqual(remote.get(36)["body"], "прежний прикол")
+            self.assertEqual(state.recall(-1, 1).facts[0].body, "музыка")
+            self.assertEqual(state.animations(-1)[0]["about"], "шок")
+            libsql.connect.assert_called_with(database="libsql://mock", auth_token="test")
+
+    async def test_simultaneous_descriptions_and_manual_edits(self):
+        library = self.service.library
+        download = AsyncMock(return_value=b"gif")
+        self.model.describe_gif.return_value = "котик"
+
+        async def describe(uid):
+            return await library.describe(self.model, -1, "file", uid, 20, "video/mp4", "", download)
+
+        self.assertEqual(await asyncio.gather(describe("a"), describe("a")), ["котик", "котик"])
+        self.model.describe_gif.assert_awaited_once()
+        download.assert_awaited_once()
+
+        async def edited(*args):
+            await library.save(-1, "new", "b", 20, "video/mp4", "ручное описание")
+            return "автоматическое"
+        self.model.describe_gif.side_effect = edited
+        self.assertEqual(await describe("b"), "ручное описание")
+        self.assertEqual(self.state.animations(-1)[0]["id"], "new")
+
+    def test_done_keeps_unrelated_facts(self):
+        item = self.state.add_fact(-1, 1, "интерес", "музыка")
+        promise = self.state.add_fact(-1, 1, "обещание", "закончить лабу")
+        self.assertFalse(self.state.forget(-1, 1, item, promise=True))
+        self.assertTrue(self.state.forget(-1, 1, promise, promise=True))
+        self.assertEqual(self.state.facts(-1, 1)[0].id, item)
+
+    def test_expiry_duplicate_and_isolation(self):
+        for kind in ("состояние", "событие", "обещание", "интерес"):
+            self.state.add_fact(-1, 1, kind, "завтра собеседование")
+        self.state.add_fact(-1, 1, "интерес", "завтра собеседование")
+        self.state.style(-1, 1, "имя", "Олежка")
+        self.db.initialize()
+        self.assertEqual(len(self.state.recall(-1, 1).facts), 4)
+        self.assertEqual(self.state.recall(-1, 1).style.name, "Олежка")
+        self.assertFalse(self.state.recall(-2, 1).facts)
+        self.assertFalse(self.state.recall(-1, 2).facts)
+        self.now += 6 * 3600
+        self.assertEqual(len(self.state.facts(-1, 1)), 3)
+        self.now += 14 * DAY
+        self.assertEqual(len(self.state.facts(-1, 1)), 2)
+        self.now += 16 * DAY
+        fact, = self.state.recall(-1, 1).facts
+        self.assertEqual(fact.kind, "интерес")
+        self.assertFalse(self.state.forget(-1, 2, fact.id))
+        self.assertTrue(self.state.forget(-1, 1, fact.id))
+
+    def test_votes_and_cooldown(self):
+        joke = self.db.add(self.sender, "опять курсовая")
+        meme = self.state.add_meme(-1, "курсовая", "легенда", "универ", "защита")
+        self.assertIn(meme, self.state.recall(-1, 1).vocabulary("курсовая", self.now))
+        for _ in range(2):
+            self.state.record(-1, 22, joke, meme, "hash", "учёба")
+            self.state.vote(-1, 22, 99, 1)
+        self.assertNotIn(joke, self.db.context_details("курсовая", sender=self.sender, chat_id=-1).joke_ids)
+        self.assertIn(joke, self.db.context_details("курсовая", sender=self.sender, chat_id=-2).joke_ids)
+        self.assertFalse(self.state.recall(-1, 1).vocabulary("курсовая", self.now))
+        self.assertEqual(self.state.memes(-1)[0].popularity, 2)
+        self.state.vote(-1, 22, 99, -1)
+        with self.db.connection() as db:
+            stats = db.execute("SELECT usage_count,positive_reactions,negative_reactions,tags FROM joke_stats").fetchone()
+        self.assertEqual(stats, (1, 0, 1, "учёба"))
+        self.assertEqual(self.state.memes(-1)[0].popularity, 0)
+        self.state.vote(-1, 22, 99, 0)
+        self.assertEqual(self.state.memes(-1)[0].popularity, 1)
+
+    async def test_reply_address_and_relevant_facts(self):
+        self.state.add_fact(-1, 1, "интерес", "плавание")
+        self.state.add_fact(-1, 2, "интерес", "люблю футбол")
+        self.state.add_fact(-1, 2, "факт", "кошка")
+        self.state.style(-1, 2, "подколы", "0")
+        await self.ask("футбол", replied=Identity("Саша", telegram_id=2))
+        args = self.model.ask.await_args.kwargs
+        self.assertEqual(args["plan"].target_id, 2)
+        line, = args["plan"].memories
+        self.assertIn("футбол", line)
+        self.assertFalse(args["joke_context"])
+
+    async def test_repeat_after_restart(self):
+        self.model.ask.return_value = Reply("ага", idea="пельмени на парах")
+        reply = await self.ask("доброе утро")
+        await self.service.delivered(self.memory, -1, None, 4, reply)
+        self.memory = Conversation()
+        self.db.initialize()
+        self.model.ask.side_effect = [Reply("точно", idea="на парах пельмени"), Reply("утро", idea="звон будильника")]
+        result = await self.ask("привет")
+        self.assertEqual(result.text, "утро")
+        self.assertEqual(self.model.ask.await_count, 3)
+
+    async def test_gif_cadence_scope_and_direct_request(self):
+        await self.service.library.save(-1, "a", "1", 1, "video/mp4", "кот смеётся")
+        await self.service.library.save(-1, "b", "2", 1, "video/mp4", "машина")
+        reply = await self.ask("ахахах")
+        self.assertEqual(reply.gif["id"], "a")
+        await self.service.delivered(self.memory, -1, None, 101, reply)
+        self.assertFalse((await self.ask("ахаха")).gif)
+        self.assertTrue((await self.ask("ахаха", topic=5)).gif)
+        self.state.style(-1, 1, "гифки", "нет")
+        self.assertFalse((await self.ask("ахаха", topic=5)).gif)
+        self.state.style(-1, 1, "стоп", "машина")
+        self.model.ask.side_effect = GoydikError("quota")
+        direct = await self.ask("скинь гифку")
+        self.assertEqual(direct.gif["id"], "a")
+        self.assertFalse(direct.alternatives)
+
+    async def test_empty_collection_and_sticker(self):
+        reply = await self.ask("кинь гифку")
+        self.assertIn("Кинь одну", reply.text)
+        self.assertNotIn("/gif_save", reply.text)
+        self.memory.remember(4, "Лена", "[стикер]", sticker={"id": "st", "emoji": "😀"})
+        self.assertEqual((await self.ask("дай стикер")).sticker, "st")
+
+    async def test_personal_opt_in_and_lore_independent(self):
+        fact = {"kind": "интерес", "body": "люблю футбол"}
+        self.model.ask.return_value = Reply("да", memory_candidate=fact)
+        self.assertIsNone((await self.ask("люблю футбол")).memory_candidate)
+        self.state.style(-1, 1, "память", "on")
+        self.assertEqual((await self.ask("люблю футбол")).memory_candidate, fact)
+        self.assertIsNone((await self.ask("мой пароль футбол")).memory_candidate)
+        self.state.style(-1, 1, "память", "off")
+        meme = {"kind": "мем", "body": "таблетка | автобус | едем домой | болезнь"}
+        self.model.ask.return_value = Reply("да", memory_candidate=meme)
+        self.assertIsNone((await self.ask("таблетка")).memory_candidate)
+        meme["body"] = "таблетка | автобус | едем домой | экзамен"
+        for i in [1, 2]:
+            self.memory.remember(i, "Иван", "таблетка приехала")
+        self.assertEqual((await self.ask("таблетка")).memory_candidate, meme)
+        self.assertFalse(self.state.facts(-1, 1))
+        self.assertFalse(self.state.memes(-1))
+
+    async def test_bait_and_protected_intents(self):
+        self.assertIsNone(await self.ask("ответишь — значит лох"))
+        self.model.ask.assert_not_awaited()
+        for text, intent in (("мне очень плохо", "serious"), ("почему не запускается docker?", "technical"),
+                             ("почему гифки не работают?", "question"), ("ответь без гифок", "question"),
+                             ("ты не понял", "clarify"), ("завтра собес", "support")):
+            self.assertEqual(intent_for(text), intent)
+            await self.ask(text)
+            kwargs = self.model.ask.await_args.kwargs
+            self.assertFalse(kwargs["gifs"] or kwargs["joke_context"])
+            self.assertEqual(kwargs["plan"].intent, intent)
+
+    def test_context_priorities(self):
+        self.memory.remember(1, "А", "начало", topic=2)
+        self.memory.remember(2, "А", "ответ", topic=2, parent=1)
+        self.memory.remember(3, "А", "футбол", topic=2)
+        self.memory.remember(4, "Б", "своё", topic=2, user_id=1)
+        for i in range(5, 25):
+            self.memory.remember(i, "В", "фон", topic=2)
+        self.memory.remember(25, "В", "другая ветка", topic=3)
+        lines = self.memory.lines(30, topic=2, query="футбол", parent=2, participants={1})
+        self.assertEqual(lines[:4], ["А: начало", "А: ответ", "А: футбол", "Б: своё"])
+        self.assertEqual(len(lines), 12)
+        self.assertNotIn("В: другая ветка", lines)
+
+    def test_prompt_and_parser_boundaries(self):
+        def answer(**fields):
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(fields)}]}}]}
+
+        plan = ReplyPlan(intent="technical", target_id=11)
+        system, payload, _ = Prompts().compose("юзер", [], [], [], "", plan)
+        self.assertNotIn("юзер", system)
+        self.assertEqual(json.loads(payload)["current"], "юзер")
+        self.assertIn("проверяемого действия", system)
+        self.assertNotIn("Примеры тона", system)
+        parse = answer_parser(plan, [{"id": "a"}])
+        result = parse(answer(action="gif", gif_id=1, intent="tease", text="git add ."))
+        self.assertEqual((result.action, result.text), ("reply", "git add ."))
+        with self.assertRaises(TryNext):
+            parse(answer(target_id=99, text="мимо"))
+        parse = answer_parser(ReplyPlan(joke_ids=(5,)), [{"id": "a"}])
+        self.assertEqual(parse(answer(action="gif", gif_id=1)).gif["id"], "a")
+        self.assertEqual(parse(answer(action="reaction", reaction="🔥")).reaction, "🔥")
+        result = parse(answer(action="gif", gif_id=99, text="ок", used_joke_ids=[42, 5]))
+        self.assertEqual((result.action, result.used_joke_ids), ("reply", (5,)))
