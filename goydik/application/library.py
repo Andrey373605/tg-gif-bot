@@ -1,6 +1,7 @@
 """Lazy, chat-scoped GIF library. Only identifiers and descriptions survive restart."""
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
@@ -11,6 +12,7 @@ from goydik.domain.gifs import GifStore, MAX_SIZE
 log = logging.getLogger(__name__)
 WRITE_RETRY_DELAYS = (0, 0.5, 2)
 PENDING_LIMIT = 64
+REFRESH_SECONDS = 30
 
 
 @dataclass
@@ -19,17 +21,27 @@ class GifLibrary:
     gifs: GifStore = field(default_factory=GifStore)
     locks: WeakValueDictionary = field(default_factory=WeakValueDictionary)
     descriptions: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
+    loaded_at: dict[int, float] = field(default_factory=dict)
     pending: OrderedDict[tuple[int, str], str] = field(default_factory=OrderedDict)
 
     def lock_for(self, *key):
         return self.locks.setdefault(key, asyncio.Lock())
 
-    async def load(self, chat):
-        if not self.store or str(chat) in self.gifs.chats:
+    async def load(self, chat, *, refresh=False):
+        if not self.store:
             return
-        async with self.lock_for("load", chat):
+
+        def needed():
             if str(chat) not in self.gifs.chats:
-                self.gifs.chats[str(chat)] = await asyncio.to_thread(self.store.animations, chat)
+                return True
+            return refresh and chat in self.loaded_at and time.monotonic() - self.loaded_at[chat] >= REFRESH_SECONDS
+
+        if needed():
+            # Serialize refreshes with saves so a stale read cannot replace a newer file ID.
+            async with self.lock_for("write", chat):
+                if needed():
+                    self.gifs.chats[str(chat)] = await asyncio.to_thread(self.store.animations, chat)
+                    self.loaded_at[chat] = time.monotonic()
 
     async def save(self, chat, file_id, uid, size, mime, about=""):
         await self.load(chat)

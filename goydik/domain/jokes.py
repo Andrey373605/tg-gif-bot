@@ -36,6 +36,7 @@ class JokeContext:
     target_id: int = 0
     joke_ids: tuple[int, ...] = ()
     tags: tuple[tuple[int, str], ...] = ()
+    person_patterns: tuple[re.Pattern, ...] = ()
 
 
 def username_key(username):
@@ -46,11 +47,29 @@ def name_key(text):
     return " ".join(text.casefold().replace("ё", "е").split())
 
 
+def instrumental(word):
+    """Common Russian forms after «с». Never reduce a name to a bare prefix."""
+    if not re.fullmatch(r"[а-я]{3,}", word):
+        return None
+    if word.endswith("я"):
+        return word[:-1] + "ей"
+    if word.endswith("а"):
+        return word[:-1] + ("ей" if word[-2] in "жчшщц" else "ой")
+    if word.endswith("й"):
+        return word[:-1] + "ем"
+    if word[-1] in "бвгджзклмнпрстфхцчшщ":
+        return word + "ом"
+    return None
+
+
 @lru_cache(maxsize=2048)
 def name_patterns(name, username, aliases, seed_patterns):
     """Cache only pure parsing work. A profile edit changes the cache key."""
     names = {name_key(value) for value in (name, username, *aliases) if value}
-    patterns = [re.compile(rf"(?<!\w){re.escape(key)}(?!\w)") for key in names]
+    # Some imported aliases are complete words (e.g. «староста»), others are regex stems.
+    literal_seeds = [seed for seed in seed_patterns if seed.endswith(("а", "я"))]
+    forms = {form for value in (name, *aliases, *literal_seeds) if value and (form := instrumental(name_key(value)))}
+    patterns = [re.compile(rf"(?<!\w){re.escape(key)}(?!\w)") for key in names | forms]
     for pattern in seed_patterns:
         # Older seed files may contain malformed patterns.
         with suppress(re.error):
@@ -71,12 +90,15 @@ def match_identity(people: list[Profile], identity: Identity) -> Profile | None:
     return by_username
 
 
+def profile_patterns(person: Profile):
+    return name_patterns(person["name"], person["username"], person["aliases"], person["seed_patterns"])
+
+
 def match_name(people: list[Profile], text: str, *, exact=False) -> Profile | None:
     normalized = name_key(MENTION.sub(" ", text))
     matches = []
     for person in people:
-        names, patterns = name_patterns(person["name"], person["username"], person["aliases"],
-                                        person["seed_patterns"])
+        names, patterns = profile_patterns(person)
         if exact:
             if normalized in names:
                 matches.append((0, -len(normalized), person["id"], person))

@@ -14,7 +14,7 @@ from goydik.application.ports import StorageError
 from goydik.domain.dialogue import topics, words
 from goydik.domain.jokes import (
     USERNAME, Identity, Profile, build_context, match_identity, match_name,
-    name_key, resolve, username_key, validate_alias, validate_body, validate_priority,
+    name_key, profile_patterns, resolve, username_key, validate_alias, validate_body, validate_priority,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -249,7 +249,9 @@ class JokeStore:
                 group.append(f"- #{number} [{priority}/5] {body}")
                 selected.append((number, tags))
         context = build_context(identity, person, personal, common)
-        return replace(context, target_id=target or 0, joke_ids=tuple(n for n, _ in selected), tags=tuple(selected))
+        named = person and (mentions or (identity is not reply and identity is not sender))
+        return replace(context, target_id=target or 0, joke_ids=tuple(n for n, _ in selected), tags=tuple(selected),
+                       person_patterns=profile_patterns(person)[1] if named else ())
 
     @staticmethod
     def topics(db, person_id):

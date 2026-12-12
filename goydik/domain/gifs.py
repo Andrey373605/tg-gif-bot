@@ -3,6 +3,8 @@
 import re
 from functools import lru_cache
 
+from goydik.domain.jokes import instrumental, name_key
+
 PER_CHAT = 150  # GIFs kept per chat, the oldest go first
 IN_PROMPT = 12  # rank the full collection locally before sending descriptions
 MAX_SIZE = 8 * 1024 * 1024  # bigger files aren't worth downloading for a description
@@ -66,14 +68,32 @@ def _features(text):
 
 @lru_cache(maxsize=1024)
 def _description(about):
-    return _features(about)
+    terms, concepts = _features(about)
+    # A name may be present only in a manually edited description.
+    for token in re.findall(r"\b[А-ЯЁа-яё]{3,5}\b", about):
+        word = name_key(token)
+        if word in terms and (form := instrumental(word)):
+            terms.add(form[:5])
+    return terms, concepts
 
 
-def shortlist(gifs, text, intent, history, feedback):
+def shortlist(gifs, text, intent, history, feedback, person_patterns=()):
     """Return descriptions for Gemini and whether a local fallback is justified."""
     query = re.sub(r"^/(?:goydik|g)(?:@\w+)?\s+", "", text, flags=re.I)
-    terms, concepts = _features(query)
     explicit = intent == "gif"
+    if explicit and person_patterns:
+        normalized = name_key(query)
+        named = next((p for p in person_patterns if p.search(normalized)), None)
+        if named:
+            def depicts_person(gif):
+                about = name_key(gif["about"])
+                return any(pattern.search(about) for pattern in person_patterns)
+
+            matches = [gif for gif in gifs if depicts_person(gif)]
+            if matches:
+                gifs = matches
+                query = named.sub(" ", normalized)
+    terms, concepts = _features(query)
     if intent in {"laugh", "tease", "celebrate"}:
         concepts.add(intent)
     if intent == "celebrate":

@@ -55,7 +55,7 @@ class ChatService:
     def gifs(self):
         return self.library.gifs
 
-    async def media_choices(self, memory, q, lines, style, intent, feedback):
+    async def media_choices(self, memory, q, lines, style, intent, feedback, person_patterns=()):
         explicit = intent == "gif"
         if not explicit:
             if style.gifs == "нет" or intent == "sticker":
@@ -66,22 +66,33 @@ class ChatService:
             if memory.since_gif.get(q.topic, interval) < interval - 1:
                 return [], False
 
-        await self.library.load(q.chat_id)
+        try:
+            await self.library.load(q.chat_id, refresh=explicit)
+        except StorageError:
+            if str(q.chat_id) not in self.gifs.chats:
+                raise
+            log.warning("Using cached GIF descriptions after refresh failed")
         available = [gif for gif in reversed(self.gifs.choices(q.chat_id))
                      if gif["about"].strip() and not style.blocked(gif["about"])]
         if not explicit:
             available = [gif for gif in available if feedback.gif_score(gif["uid"]) > -0.3]
         choices = fresh_gifs(available, q.text, lines)
-        if not choices:
-            # Small collections can be reused after the pause. Don't mirror the incoming GIF.
-            choices = fresh_gifs(available, q.text, [] if explicit else lines[-2:])
+        if not choices and not explicit:
+            choices = fresh_gifs(available, q.text, lines[-2:])
         # A mention on someone else's message keeps the GIF request in caller_text.
         query = q.caller_text or q.text
         if q.text != query:
             lines = [*lines, "Реплика: " + q.text]
         elif q.note and q.parent:
             lines = [*lines, "Ответ: " + q.note]
-        return shortlist(choices, query, intent, lines, feedback)
+        ranked, matched = shortlist(choices, query, intent, lines, feedback, person_patterns)
+        if explicit and not matched and len(choices) < len(available):
+            # A direct request can repeat a specific GIF, but never echo the incoming one.
+            all_choices = fresh_gifs(available, q.text, [])
+            retry, exact = shortlist(all_choices, query, intent, lines, feedback, person_patterns)
+            if exact or not ranked:
+                return retry, exact
+        return ranked, matched
 
     async def answer(self, memory: Conversation, q: Question) -> Reply | None:
         intent = intent_for(q.caller_text or q.text)
@@ -114,7 +125,9 @@ class ChatService:
                                  participants={i for i in (sender_id, target) if i})
             if not safe:
                 stickers = memory.stickers(q.topic, q.message_id)
-                choices, prefer = await self.media_choices(memory, q, lines, style, intent, recall.feedback)
+                choices, prefer = await self.media_choices(
+                    memory, q, lines, style, intent, recall.feedback, context.person_patterns,
+                )
 
         if want_gif and not choices:
             if q.in_group and any(not g["about"].strip() for g in self.gifs.choices(q.chat_id)):

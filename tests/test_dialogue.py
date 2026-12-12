@@ -296,6 +296,36 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone((await self.ask("/goydik@unit_bot кинь гифку")).gif)
         self.assertIsNone((await self.ask("кинь гифку с танцующим драконом")).gif)
 
+    async def test_explicit_gif_request_matches_inflected_name_before_prompt_limit(self):
+        about = "Мужчина в очках (Женя) молча жуёт"
+        self.service.gifs.add(-1, "correct", "old", about)
+        for i in range(20):
+            self.service.gifs.add(-1, str(i), str(i), "Женщина, выражение недоумения")
+        self.memory.remember(4, "Гойдик", f"[гифка: {about}]")
+        result = await self.ask("кинь гифку с Женей")
+        self.assertEqual(result.gif["id"], "correct")
+        self.assertEqual([g["id"] for g in self.model.ask.await_args.kwargs["gifs"]], ["correct"])
+        self.assertFalse(result.alternatives)
+        self.state.style(-1, 1, "стоп", "Женя")
+        self.assertIsNone((await self.ask("кинь гифку с Женей")).gif)
+
+    async def test_gif_profile_aliases_and_external_description_update(self):
+        person = Identity("Женя", "some_name", 88)
+        self.db.add(person, "шутка")
+        self.db.add_alias(person, "Капитан")
+        with self.db.connection(write=True) as db:
+            db.execute("UPDATE people SET seed_patterns=? WHERE telegram_id=?",
+                       (json.dumps([r"жен[яеюи](?!\w)", "женьк", "женёк", "староста"]), person.telegram_id))
+        self.state.save_animation(-1, dict(id="file", uid="unique", about="Мужчина в очках"))
+        await self.service.library.load(-1)
+        self.state.save_animation(-1, dict(id="file", uid="unique", about="Женя жуёт"))
+        self.service.library.loaded_at[-1] -= 60
+        self.model.ask.side_effect = GoydikError("quota")
+        for text in ("кинь гифку с Женей", "скинь гифку с капитаном", "гифку с Женькой", "гифку со старостой"):
+            self.assertEqual((await self.ask(text)).gif["id"], "file")
+        self.assertIsNone((await self.ask("кинь гифку с женщиной")).gif)
+        self.assertIsNone((await self.ask("кинь гифку с женой")).gif)
+
     async def test_gif_shortlist_context_and_emotional_matches(self):
         add = self.service.gifs.add
         add(-1, "emotion", "t", "Шокированная черепаха с выпученными глазами")
