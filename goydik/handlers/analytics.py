@@ -80,7 +80,8 @@ def models(rows, order, task):
     if order:
         lines.append("\nПорядок вызова сейчас")
         for key, names in order.items():
-            lines.append(TASK_NAMES[key] + " — " + " → ".join(name[:48] for name in names[:6]))
+            queue = " → ".join(name[:48] for name in names[:6]) or "все модели на паузе"
+            lines.append(TASK_NAMES[key] + " — " + queue)
     return lines
 
 
@@ -119,7 +120,10 @@ class AnalyticsHandlers:
             rows = await asyncio.to_thread(self.reports.model_stats, days, task)
             lines += models(rows, order, task)
         elif page == "learning":
-            lines += ["Форматы ответов"]
+            humor, notes, pending = await asyncio.to_thread(self.reports.learning_counts)
+            lines += [f"Сейчас в памяти групп — {humor} местных шуток из разговоров участников",
+                      f"Заметок из диалогов с ботом — {notes} · в очереди диалогов — {pending}",
+                      "\nФорматы ответов"]
             for row in await asyncio.to_thread(self.reports.rankings, days, "formats"):
                 lines.append(f"{ACTIONS[row.label]} · оценено {row.rated}/{row.uses} · 👍 {row.positive} · 👎 {row.negative}")
             lines += ["\nТон текстовых ответов"]

@@ -27,7 +27,8 @@ def model_from_env(env, *, metrics=None):
     key = env.get("GEMINI_API_KEY")
     if not key:
         return None
-    return Gemini(key, env.get("GEMINI_MODEL", ""), env.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK), metrics=metrics)
+    return Gemini(key, env.get("GEMINI_MODEL", ""), env.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK),
+                  metrics=metrics, learning_model=env.get("GEMINI_LEARNING_MODEL", ""))
 
 
 def store_from_env(env):

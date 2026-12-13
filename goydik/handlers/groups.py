@@ -24,6 +24,7 @@ MENTIONS_PER_MESSAGE = 30
 class GroupHandlers:
     groups: GroupSource | None
     summaries: SummaryService | None
+    learn_humor: bool = False
 
     async def tag_all(self, update: Update, context: Context):
         msg = update.message
@@ -62,6 +63,15 @@ class GroupHandlers:
         Needs privacy mode off in @BotFather, otherwise Telegram sends only commands and tags."""
         msg = update.effective_message
         edited = update.edited_message is not None
+        if self.learn_humor:
+            sender, replied = msg.from_user, msg.reply_to_message
+            eligible = (sender and not sender.is_bot and not msg.sender_chat and not msg.forward_origin
+                        and not msg.has_protected_content and not (replied and replied.from_user
+                                                                 and replied.from_user.is_bot))
+            context.chat_data.humor.observe(
+                msg.message_id, sender.id if eligible else None, msg.text or msg.caption or "",
+                int(msg.date.timestamp()), topic_id(msg), replied.message_id if replied else None, edited=edited,
+            )
         line = "" if (msg.text or "").startswith("/") else describe_message(msg, context.bot.username)
         session = context.chat_data.summaries
         if session is None and line and not edited and self.summaries is not None:

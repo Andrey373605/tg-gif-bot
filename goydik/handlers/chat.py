@@ -43,6 +43,10 @@ class ChatHandlers:
         await context.chat_data.reactions.record_reply(self.settings.store, update, context.bot)
 
     async def reaction(self, update: Update, context: Context):
+        event = update.message_reaction
+        if event and event.chat.id < 0 and event.user and not event.user.is_bot:
+            context.chat_data.humor.react(event.message_id, event.user.id,
+                                          {getattr(r, "emoji", None) for r in event.new_reaction}, update.update_id)
         await context.chat_data.reactions.record(self.settings.store, update)
 
     async def observe_animation(self, update, context):

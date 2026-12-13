@@ -54,6 +54,9 @@ def build_app(token, *, env=None):
     summaries = SummaryService(model, groups) if model else None
     chat_handlers = ChatHandlers(chat, basic, MemoryHandlers(state, index))
     training_store = TrainingStore(store)
+    learn_humor = model is not None and env.get("GOYDIK_GROUP_LEARNING", "on").strip().lower() not in {
+        "off", "false", "0",
+    }
     background = []
 
     async def startup(app):
@@ -63,7 +66,12 @@ def build_app(token, *, env=None):
         await set_commands(app)
         if chat is not None:
             background.append(asyncio.create_task(chat_handlers.backfill(app.bot), name="gif-description-backfill"))
-            background.append(asyncio.create_task(Consolidator(training_store, model).run(), name="learning-consolidation"))
+            def windows():
+                return [(chat, data.humor) for chat, data in app.chat_data.items() if chat < 0 and data.humor.samples]
+
+            worker = Consolidator(training_store, model)
+            background.append(asyncio.create_task(worker.run(windows if learn_humor else None),
+                                                  name="learning-consolidation"))
 
     async def stop_workers(app):
         for task in background:
@@ -87,7 +95,7 @@ def build_app(token, *, env=None):
     register(app, basic=basic, admin=admin, media=MediaHandlers(MediaService(media), index),
              reports=AnalyticsHandlers(admin, reports, metrics, model),
              exports=ExportHandlers(admin, training_store),
-             group=GroupHandlers(groups, summaries), chat=chat_handlers)
+             group=GroupHandlers(groups, summaries, learn_humor), chat=chat_handlers)
     return app
 
 

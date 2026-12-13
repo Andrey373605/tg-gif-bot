@@ -11,6 +11,7 @@ from telegram.constants import ChatAction
 from telegram.ext import CallbackContext, ExtBot
 
 from goydik.domain.conversation import Conversation
+from goydik.domain.group_humor import HumorWindow
 from goydik.application.summaries import SummarySession
 from goydik.handlers.joke_admin import JokeAdmin
 from goydik.handlers.joke_menu import entry_keyboard
@@ -29,6 +30,7 @@ HELP = (
     "Если отметить меня в ответ на чьё-то сообщение, Гойдик его прокомментирует. "
     "А чтобы продолжить разговор, просто ответь на сообщение Гойдика.\n"
     "В группах бот сохраняет обращения к нему, свои ответы и реакции для улучшения диалогов. Короткие ответы вроде «ахах» или «не смешно» тоже учитываются как оценки.\n"
+    "Для понимания местных шуток бот может передавать Gemini короткие фрагменты разговоров между участниками и сохранять смысл повторяющихся фраз для этой группы.\n"
     "Команды для групп\n"
     "/all или @all — отметить участников группы\n"
     "/briefly — догнать переписку. Можно ответить на первое пропущенное сообщение или написать /briefly 100\n"
@@ -56,6 +58,7 @@ INC_USAGE = (
 @dataclass
 class ChatState:
     conversation: Conversation = field(default_factory=Conversation)
+    humor: HumorWindow = field(default_factory=HumorWindow)
     summaries: SummarySession | None = None
     reactions: ReactionTracker = field(default_factory=ReactionTracker)
 

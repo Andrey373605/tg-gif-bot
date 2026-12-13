@@ -275,6 +275,8 @@ class MemoryHandlers:
                             self.drafts.pop(key, None)
                     local = context.chat_data if chat == draft.chat else context.application.chat_data.get(chat)
                     if local:
+                        if humor := getattr(local, "humor", None):
+                            humor.forget(user)
                         memory = local.conversation
                         memory.private.clear()
                         memory.ideas.clear()

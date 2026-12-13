@@ -34,6 +34,14 @@ LEARNING_SCHEMA = {"type": "OBJECT", "required": ["items"], "properties": {
         },
     }},
 }}
+GROUP_SCHEMA = {"type": "OBJECT", "required": ["items"], "properties": {
+    "items": {"type": "ARRAY", "maxItems": 3, "items": {
+        "type": "OBJECT", "required": ["case", "phrase", "meaning", "when"], "properties": {
+            "case": {"type": "INTEGER"}, "phrase": {"type": "STRING"},
+            "meaning": {"type": "STRING"}, "when": {"type": "STRING"},
+        },
+    }},
+}}
 DESCRIBE_SCHEMA = {"type": "OBJECT", "properties": {"about": {"type": "STRING"}}, "required": ["about"]}
 SUMMARY_SCHEMA = {"type": "OBJECT", "properties": {"summary": {"type": "STRING"}}, "required": ["summary"]}
 BLOCKED = "не-не, про это я даже бухой говорить не буду 🙅"
@@ -58,10 +66,12 @@ class TryNext(Exception):
 
 
 class Gemini:
-    def __init__(self, api_key, preferred="", fallbacks=DEFAULT_FALLBACK, *, transport=None, metrics=None):
+    def __init__(self, api_key, preferred="", fallbacks=DEFAULT_FALLBACK, *, transport=None, metrics=None,
+                 learning_model=""):
         self.metrics = metrics or ModelMetrics()
         models = [PRIMARY_MODEL, preferred, *fallbacks.split(",")]
         self.models = tuple(dict.fromkeys(m.strip() for m in models if m.strip()))
+        self.learning_model = learning_model.strip()
         self.busy_until = {}
         self.prompts = Prompts()
         self.client = httpx.AsyncClient(
@@ -99,6 +109,11 @@ class Gemini:
                             LEARNING_SCHEMA, temperature=0.2)
         return await self.generate(body, parse_learning, task="learning")
 
+    async def interpret_jokes(self, cases):
+        body = request_body(self.prompts.parts["group_humor"], json.dumps(cases, ensure_ascii=False),
+                            GROUP_SCHEMA, temperature=0.2)
+        return await self.generate(body, parse_learning, task="learning")
+
     async def describe_gif(self, data, mime_type, hint=""):
         """A short description of a GIF (its video bytes) for picking it as a reaction later.
         `hint`: what's known besides the picture, like its caption or file name."""
@@ -117,15 +132,30 @@ class Gemini:
         body = request_body(prompt, content, DESCRIBE_SCHEMA, temperature=0.2)
         return await self.generate(body, parse_about, task=task)
 
+    def task_models(self, task):
+        if task == "learning":
+            if self.learning_model:
+                return (self.learning_model,)
+            return tuple(m for m in self.models if not m.endswith("-lite"))
+        if task == "gif":
+            # Leave more of the primary model's quota for dialogue and interpretation.
+            return tuple(sorted(self.models, key=lambda m: not m.endswith("-lite")))
+        return self.models
+
     def model_order(self, task):
         now = time.monotonic()
         busy = {model for model, until in self.busy_until.items() if until > now}
-        return self.metrics.order(self.models, task, busy)
+        models = self.task_models(task)
+        if task == "learning":
+            return [m for m in models if m not in busy]
+        return self.metrics.order(models, task, busy)
 
     async def generate(self, body, parse, *, task="reply"):
         """Ask models[0]; if it fails, or is silent for HEDGE_AFTER seconds, ask the next one too.
         The first proper answer wins, the rest are cancelled."""
         queue = self.model_order(task)
+        if not queue:
+            raise GoydikError(TIRED)
         running = set()
         error = BROKEN
 
@@ -138,7 +168,7 @@ class Gemini:
         start_next()
         try:
             while running:
-                wait = HEDGE_AFTER if queue else None
+                wait = HEDGE_AFTER if queue and task != "learning" else None
                 done, _ = await asyncio.wait(running, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
                     start_next()  # current model is taking too long, don't just wait for it
@@ -176,7 +206,7 @@ class Gemini:
             raise
         finally:
             elapsed = round(1000 * (time.monotonic() - started))
-            self.metrics.observe(task, model, elapsed, outcome, model != self.models[0], parallel)
+            self.metrics.observe(task, model, elapsed, outcome, model != self.task_models(task)[0], parallel)
 
     async def _attempt(self, model, body, parse):
         """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""

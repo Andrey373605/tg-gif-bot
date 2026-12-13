@@ -5,6 +5,10 @@ import time
 from goydik.domain.memory import DAY
 
 SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS group_humor (
+        chat INTEGER NOT NULL, topic INTEGER NOT NULL, phrase TEXT NOT NULL,
+        occasion TEXT NOT NULL, note TEXT NOT NULL, updated INTEGER NOT NULL,
+        PRIMARY KEY(chat,topic,phrase))""",
     """CREATE TABLE IF NOT EXISTS learning_examples (
         id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, message INTEGER NOT NULL,
         author INTEGER NOT NULL, created INTEGER NOT NULL, prompt TEXT NOT NULL, answer TEXT NOT NULL,
@@ -102,6 +106,17 @@ class TrainingStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
         self.clock = clock
+
+    def save_group_jokes(self, chat, notes):
+        with self.connection(write=True) as db:
+            for item in notes:
+                db.execute("""INSERT INTO group_humor(chat,topic,phrase,occasion,note,updated)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(chat,topic,phrase) DO UPDATE SET
+                    occasion=excluded.occasion,note=excluded.note,updated=excluded.updated""",
+                           (chat, item["topic"] or 0, item["phrase"], item["when"], item["note"], int(self.clock())))
+            db.execute("""DELETE FROM group_humor WHERE rowid IN (
+                SELECT rowid FROM group_humor WHERE chat=? ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 40)""",
+                       (chat,))
 
     def pending_batch(self, size, min_age):
         cutoff = int(self.clock()) - min_age

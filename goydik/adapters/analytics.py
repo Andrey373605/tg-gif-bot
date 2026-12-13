@@ -147,6 +147,11 @@ class AnalyticsStore:
         entries = [Ranking(label(row[0]), *row[1:]) for row in rows]
         return sorted(entries, key=lambda x: (x.positive - x.negative, x.uses), reverse=True)
 
+    def learning_counts(self):
+        with self.connection() as db:
+            return db.execute("""SELECT (SELECT count(*) FROM group_humor),
+                (SELECT count(*) FROM learned_notes), (SELECT count(*) FROM learning_examples)""").fetchone()
+
     def adaptations(self):
         # Same rolling window as recall, grouped within each chat before combining totals.
         with self.connection() as db:

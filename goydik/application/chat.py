@@ -1,6 +1,7 @@
 """Answer a message using only domain data and injected dependencies."""
 import asyncio
 import logging
+import re
 import time
 from hashlib import sha256
 from dataclasses import dataclass, field
@@ -142,12 +143,23 @@ class ChatService:
                          else "Я собираю гифки только в группах.", intent="gif")
         can_suggest = bool(sender_id and not q.replied and not SENSITIVE.search(q.text))
         use_jokes = not safe and style.tease > 0 and not style.blocked(context.text)
+        learned = []
+        explain = intent == "question" and bool(re.search(
+            r"\b(?:что (?:значит|означает|такое|за (?:мем|прикол))|объясни (?:мем|прикол|шутку))\b",
+            q.caller_text or q.text, re.I,
+        ))
+        if q.in_group and (not safe or explain):
+            query = q.text
+            if continues_joke(q.caller_text) and not q.note:
+                query = memory.recent_subject(q.message_id, q.topic, q.parent) or query
+            if not style.blocked(query):
+                hints = matching_notes(recall.learned, query, humor=use_jokes, topic=q.topic, explain=explain)
+                learned = [line for line in hints if not style.blocked(line)]
         plan = ReplyPlan(
             intent=intent, target_id=target, style=style, stickers=stickers, feedback=recall.feedback,
             joke_ids=context.joke_ids if use_jokes else (),
             memories=recall.relevant(q.text) if intent not in {"serious", "technical"} else [],
-            learned=[line for line in matching_notes(recall.learned, q.text, humor=use_jokes)
-                     if not style.blocked(line)] if q.in_group and not safe else [],
+            learned=learned,
             lore={} if safe else recall.vocabulary(q.text, int(time.time())),
             previous=list(memory.ideas.get(q.topic, ())), group=q.in_group, prefer_gif=prefer,
             suggest=can_suggest and target == sender_id and style.suggestions and (not safe or intent == "support"),

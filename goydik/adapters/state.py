@@ -189,12 +189,14 @@ class StateStore:
                     ORDER BY created DESC LIMIT 40)
                 UNION ALL SELECT 'learned',notes,NULL,NULL,NULL,NULL,NULL,NULL FROM (
                     SELECT notes FROM learned_batches WHERE chat=? ORDER BY id DESC LIMIT 12)
+                UNION ALL SELECT 'humor',topic,phrase,occasion,note,NULL,NULL,NULL FROM (
+                    SELECT topic,phrase,occasion,note FROM group_humor WHERE chat=? ORDER BY updated DESC LIMIT 40)
                 UNION ALL SELECT 'rating',d.intent,d.action,d.tone,d.gif_uid,sum(v.score),NULL,NULL FROM (
                     SELECT chat,message,intent,action,tone,gif_uid FROM deliveries WHERE chat=? AND created>=?
                     AND action IN ('reply','gif','sticker') ORDER BY created DESC,message DESC LIMIT ?) d
                     JOIN votes v ON v.chat=d.chat AND v.message=d.message GROUP BY d.chat,d.message
             """, (chat, owner, chat, owner, now, chat, chat, now - 7 * DAY, chat,
-                  chat, now - 30 * DAY, FEEDBACK_LIMIT)).fetchall()
+                  chat, chat, now - 30 * DAY, FEEDBACK_LIMIT)).fetchall()
         result = Recall()
         for kind, *data in rows:
             if kind == "style":
@@ -205,6 +207,9 @@ class StateStore:
                 result.memes.append(Meme(*data))
             elif kind == "learned":
                 result.learned.extend(json.loads(data[0]))
+            elif kind == "humor":
+                result.learned.append(dict(kind="humor", topic=data[0] or None, phrase=data[1],
+                                           keywords=data[2], note=data[3]))
             elif kind == "rating":
                 result.feedback.add(*data[:5])
             else:
