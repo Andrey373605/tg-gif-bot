@@ -243,7 +243,8 @@ class Gemini:
             raise
         finally:
             elapsed = round(1000 * (time.monotonic() - started))
-            self.metrics.observe(task, model, elapsed, outcome, model != self.task_models(task)[0], parallel)
+            self.metrics.observe(task, model, elapsed, outcome, model != self.task_models(task)[0],
+                                 parallel, key_slot=slot + 1)
 
     async def _attempt(self, model, body, parse, slot):
         """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""

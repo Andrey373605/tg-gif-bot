@@ -32,11 +32,12 @@ class ModelMetrics:
     def order(self, models, task, busy=()):
         return self.router.order(models, task, self.clock(), busy)
 
-    def observe(self, task, model, milliseconds, outcome, fallback, parallel):
+    def observe(self, task, model, milliseconds, outcome, fallback, parallel, *, key_slot=None):
         sample = Attempt(uuid4().hex, int(self.clock()), task, model, milliseconds, outcome, fallback, parallel)
         self.router.observe(sample)
-        log.info("model.attempt id=%s task=%s model=%s outcome=%s ms=%s fallback=%s parallel=%s",
-                 sample.token[:12], task, model, outcome, milliseconds, fallback, parallel)
+        log.info("model.attempt id=%s task=%s model=%s outcome=%s ms=%s fallback=%s parallel=%s slot=%s",
+                 sample.token[:12], task, model, outcome, milliseconds, fallback, parallel,
+                 key_slot if key_slot is not None else "-")
         if self.store:
             if len(self.pending) == self.pending.maxlen:
                 log.warning("model.metrics dropped=1 reason=queue_full")
