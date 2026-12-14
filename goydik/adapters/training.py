@@ -2,6 +2,7 @@
 import json
 import time
 
+from goydik.domain.feedback import FEEDBACK_LIMIT, MIN_RATED
 from goydik.domain.memory import DAY
 
 SCHEMA = (
@@ -13,18 +14,36 @@ SCHEMA = (
         id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, message INTEGER NOT NULL,
         author INTEGER NOT NULL, created INTEGER NOT NULL, prompt TEXT NOT NULL, answer TEXT NOT NULL,
         media TEXT NOT NULL, action TEXT NOT NULL, intent TEXT NOT NULL, tone TEXT NOT NULL,
-        joke INTEGER, meme INTEGER, elapsed_ms INTEGER, UNIQUE(chat,message))""",
+        joke INTEGER, meme INTEGER, elapsed_ms INTEGER, batch_id INTEGER, UNIQUE(chat,message))""",
     "CREATE INDEX IF NOT EXISTS learning_author ON learning_examples(chat,author)",
     "CREATE INDEX IF NOT EXISTS learning_created ON learning_examples(created)",
     "CREATE INDEX IF NOT EXISTS learning_by_chat ON learning_examples(chat,id)",
     """CREATE TABLE IF NOT EXISTS learned_batches (
         id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, created INTEGER NOT NULL,
-        source_count INTEGER NOT NULL, notes TEXT NOT NULL)""",
+        source_count INTEGER NOT NULL, notes TEXT NOT NULL, stats TEXT)""",
     "CREATE INDEX IF NOT EXISTS learned_by_chat ON learned_batches(chat,id DESC)",
     """CREATE VIEW IF NOT EXISTS learned_notes AS
         SELECT b.id AS batch_id,b.chat,b.created,b.source_count,
                json_extract(n.value,'$.kind') AS kind,json_extract(n.value,'$.keywords') AS keywords,
                json_extract(n.value,'$.note') AS note FROM learned_batches b,json_each(b.notes) n""",
+    """CREATE VIEW IF NOT EXISTS learning_feedback AS
+        SELECT d.chat,d.message,d.created,d.action,d.intent,d.tone,d.joke,
+               sum(v.source='reaction') AS emoji_votes,sum(v.source='reply') AS text_votes,
+               sum(v.score>0) AS positive,sum(v.score<0) AS negative,sum(v.score) AS balance,
+               CASE WHEN sum(v.score)>0 THEN 1 WHEN sum(v.score)<0 THEN -1 ELSE 0 END AS direction
+        FROM deliveries d JOIN votes v USING(chat,message) GROUP BY d.chat,d.message""",
+    """CREATE VIEW IF NOT EXISTS batch_input(chat,created,ids,notes,stats)
+        AS SELECT NULL,NULL,NULL,NULL,NULL WHERE 0""",
+    # One statement commits the result and moves exactly these examples out of the
+    # pending queue. Keep raw examples and their live reactions even for empty results.
+    """CREATE TRIGGER IF NOT EXISTS archive_batch INSTEAD OF INSERT ON batch_input
+        BEGIN
+            INSERT INTO learned_batches(chat,created,source_count,notes,stats)
+            VALUES(NEW.chat,NEW.created,json_array_length(NEW.ids),NEW.notes,NEW.stats);
+            UPDATE learning_examples SET batch_id=last_insert_rowid()
+            WHERE chat=NEW.chat AND batch_id IS NULL AND id IN (SELECT value FROM json_each(NEW.ids));
+            SELECT CASE WHEN changes()!=json_array_length(NEW.ids) THEN RAISE(ABORT,'Batch changed') END;
+        END""",
     """CREATE TABLE IF NOT EXISTS learning_reactions (
         chat INTEGER, message INTEGER, actor INTEGER, emojis TEXT NOT NULL, score INTEGER NOT NULL,
         changed INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(chat,message,actor),
@@ -71,14 +90,6 @@ SCHEMA = (
 )
 
 
-def save_example(db, chat, message, now, example, action, intent, tone, joke, meme, elapsed_ms):
-    db.execute("""INSERT OR IGNORE INTO learning_examples
-        (chat,message,author,created,prompt,answer,media,action,intent,tone,joke,meme,elapsed_ms)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-               (chat, message, example.author, now, example.prompt, example.answer, example.media,
-                action, intent, tone, joke, meme or None, elapsed_ms))
-
-
 def save_reaction(db, chat, message, actor, score, emojis, changed, seq):
     # An empty set records the update order, so an older event cannot undo removal.
     return db.execute("""
@@ -105,6 +116,7 @@ def save_counts(db, chat, message, counts, changed, seq):
 class TrainingStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
+        self.idempotent_returning = database.idempotent_returning
         self.clock = clock
 
     def save_group_jokes(self, chat, notes):
@@ -118,46 +130,63 @@ class TrainingStore:
                 SELECT rowid FROM group_humor WHERE chat=? ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 40)""",
                        (chat,))
 
-    def pending_batch(self, size, min_age):
+    def pending_batch(self, size, min_age, *, limit=None):
         cutoff = int(self.clock()) - min_age
         with self.connection() as db:
             rows = db.execute("""
                 WITH candidate AS (
-                    SELECT chat FROM learning_examples WHERE created<=? GROUP BY chat HAVING count(*)>=?
+                    SELECT chat FROM learning_examples WHERE batch_id IS NULL AND created<=?
+                    GROUP BY chat HAVING count(*)>=?
                     ORDER BY min(id) LIMIT 1
                 )
-                SELECT v.id,e.chat,v.prompt,v.answer,v.media,v.action,v.reactions
+                SELECT v.id,e.chat,v.prompt,v.answer,v.media,v.action,v.reactions,v.intent,v.tone
                 FROM learning_examples e JOIN candidate c ON e.chat=c.chat JOIN learning_data_v3 v ON v.id=e.id
-                WHERE e.created<=? ORDER BY e.id LIMIT ?
-            """, (cutoff, size, cutoff, size)).fetchall()
-        if not rows:
-            return None
+                WHERE e.batch_id IS NULL AND e.created<=? ORDER BY e.id LIMIT ?
+            """, (cutoff, size, cutoff, limit or size)).fetchall()
+            if not rows:
+                return None
+            # Recompute after late votes or edits. Do not send old chat text a second time.
+            history = db.execute("""
+                WITH rated AS (
+                    SELECT e.intent,e.action,e.tone,sum(v.score) AS score
+                    FROM learning_examples e JOIN votes v USING(chat,message)
+                    WHERE e.chat=? AND e.batch_id IS NOT NULL
+                    GROUP BY e.id HAVING sum(v.score)!=0 ORDER BY e.id DESC LIMIT ?)
+                SELECT intent,action,tone,sum(score>0),sum(score<0)
+                FROM rated GROUP BY intent,action,tone HAVING count(*)>=?
+            """, (rows[0][1], FEEDBACK_LIMIT, MIN_RATED)).fetchall()
+        prior = {(intent, action, tone): dict(approved=up, disapproved=down)
+                 for intent, action, tone, up, down in history}
         turns = []
-        for _, _, prompt, answer, media, action, reactions in rows:
+        for _, _, prompt, answer, media, action, reactions, intent, tone in rows:
             signals = json.loads(reactions or "[]")
             score = sum(r["score"] * r.get("count", 1) for r in signals)
-            turn = dict(prompt=prompt[:700], answer=answer[:700], media=media[:300], action=action, score=score)
+            turn = dict(prompt=prompt[:700], answer=answer[:700], media=media[:300], action=action,
+                        intent=intent, tone=tone, score=score)
+            if previous := prior.pop((intent, action, tone), None):
+                turn["prior"] = previous
             kinds = sorted({r["reply_kind"] for r in signals if r.get("source") == "reply"})
             if kinds:
                 turn["reply_feedback"] = kinds
             turns.append(turn)
         return rows[0][1], [row[0] for row in rows], turns
 
-    def finish_batch(self, chat, ids, notes):
-        placeholders = ",".join("?" for _ in ids)
-        with self.connection(write=True) as db:
-            retained = db.execute(f"SELECT count(*) FROM learning_examples WHERE chat=? AND id IN ({placeholders})",
-                                  (chat, *ids)).fetchone()[0]
-            if retained != len(ids):
-                return False
-            db.execute(f"DELETE FROM learning_examples WHERE chat=? AND id IN ({placeholders})", (chat, *ids))
-            if notes:
-                db.execute("INSERT INTO learned_batches(chat,created,source_count,notes) VALUES (?,?,?,?)",
-                           (chat, int(self.clock()), len(ids), json.dumps(notes, ensure_ascii=False)))
-                db.execute("""DELETE FROM learned_batches WHERE chat=? AND id IN (
-                    SELECT id FROM learned_batches WHERE chat=? ORDER BY id DESC LIMIT -1 OFFSET 12)""",
-                           (chat, chat))
-            return True
+    def finish_batch(self, chat, ids, notes, *, stats=None):
+        if not ids:
+            return False
+        # The source IDs are checked and consumed in the same statement. If /forgetme
+        # removed even one turn during inference, discard the entire proposed result.
+        source = json.dumps(ids)
+        rows = self.idempotent_returning("batch", """
+            INSERT INTO batch_input
+            SELECT ?,?,?,?,? WHERE (
+                SELECT count(*) FROM learning_examples WHERE chat=? AND batch_id IS NULL
+                    AND id IN (SELECT value FROM json_each(?))
+            )=?
+            RETURNING 1
+        """, (chat, int(self.clock()), source, json.dumps(notes, ensure_ascii=False),
+              json.dumps(stats) if stats else None, chat, source, len(ids)), foreign_keys=True)
+        return bool(rows)
 
     def rows(self, days=0, rated=False, chat=None):
         since = int(self.clock()) - days * DAY if days else 0
@@ -169,7 +198,7 @@ class TrainingStore:
             condition = " AND e.chat=?" if chat is not None else ""
             params = (after, upper, since, chat) if chat is not None else (after, upper, since)
             with self.connection() as db:
-                cursor = db.execute(f"""SELECT v.* FROM learning_examples e
+                cursor = db.execute(f"""SELECT v.*,e.batch_id FROM learning_examples e
                     JOIN learning_data_v3 v ON v.id=e.id WHERE e.id>? AND e.id<=? AND e.created>=?
                     {condition} ORDER BY e.id LIMIT 64""", params)
                 names = [col[0] for col in cursor.description]

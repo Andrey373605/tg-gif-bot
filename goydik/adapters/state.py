@@ -1,5 +1,7 @@
 """Chat-local state in the bot's existing SQLite/libSQL database."""
 import json
+import logging
+import re
 import time
 from dataclasses import asdict
 
@@ -10,7 +12,9 @@ from goydik.domain.dialogue import Style
 from goydik.domain.feedback import FEEDBACK_LIMIT, ReplyFeedback
 from goydik.domain.gifs import MAX_SIZE, PER_CHAT
 from goydik.domain.memory import DAY, KINDS, Fact, Meme, Recall, change_style, short
+from goydik.domain.training import confirmed_notes
 
+log = logging.getLogger(__name__)
 ANIMATION_FIELDS = ("id", "uid", "about", "size", "mime")
 DELIVERY_SQL = ", ".join(f"{key} {spec}" for key, spec in DELIVERY_FIELDS.items())
 
@@ -44,6 +48,13 @@ SCHEMA = (
         PRIMARY KEY(chat, kind, uid))""",
     "CREATE INDEX IF NOT EXISTS media_recent ON media_cache(chat,kind,updated DESC)",
     "CREATE INDEX IF NOT EXISTS media_expiry ON media_cache(updated)",
+    """CREATE TRIGGER IF NOT EXISTS limit_media_cache AFTER INSERT ON media_cache
+        BEGIN
+            DELETE FROM media_cache WHERE rowid IN (
+                SELECT rowid FROM media_cache WHERE chat=NEW.chat AND kind=NEW.kind
+                ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 256
+            );
+        END""",
     """CREATE TABLE IF NOT EXISTS joke_stats (
         chat INTEGER, joke INTEGER REFERENCES jokes(id) ON DELETE CASCADE,
         last_used_at INTEGER DEFAULT 0, usage_count INTEGER DEFAULT 0, positive_reactions INTEGER DEFAULT 0,
@@ -57,28 +68,65 @@ SCHEMA = (
         chat INTEGER, message INTEGER, actor INTEGER, score INTEGER,
         source TEXT NOT NULL DEFAULT 'reaction', PRIMARY KEY(chat, message, actor),
         FOREIGN KEY(chat, message) REFERENCES deliveries(chat, message) ON DELETE CASCADE)""",
+    # This empty view passes optional inputs to a single server-side statement.
+    # Only learning_examples ever stores the text. A duplicate never fires the trigger.
+    """CREATE VIEW IF NOT EXISTS delivery_input(
+        chat,message,joke,meme,fingerprint,created,action,intent,tone,gif_uid,elapsed_ms,retried,
+        tags,author,prompt,answer,media)
+        AS SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE 0""",
+    """CREATE TRIGGER IF NOT EXISTS save_delivery INSTEAD OF INSERT ON delivery_input
+        BEGIN
+            INSERT INTO deliveries(chat,message,joke,meme,fingerprint,created,action,intent,tone,gif_uid,elapsed_ms,retried)
+            VALUES(NEW.chat,NEW.message,NEW.joke,NEW.meme,NEW.fingerprint,NEW.created,NEW.action,
+                   NEW.intent,NEW.tone,NEW.gif_uid,NEW.elapsed_ms,NEW.retried);
+            INSERT INTO learning_examples(chat,message,author,created,prompt,answer,media,action,intent,tone,
+                                          joke,meme,elapsed_ms)
+            SELECT NEW.chat,NEW.message,NEW.author,NEW.created,NEW.prompt,NEW.answer,NEW.media,NEW.action,
+                   NEW.intent,NEW.tone,NEW.joke,nullif(NEW.meme,0),NEW.elapsed_ms
+            WHERE NEW.author IS NOT NULL;
+            INSERT INTO joke_stats(chat,joke,last_used_at,usage_count,tags)
+            SELECT NEW.chat,NEW.joke,NEW.created,1,NEW.tags
+            WHERE NEW.joke>0 AND EXISTS(SELECT 1 FROM jokes WHERE id=NEW.joke)
+            ON CONFLICT(chat,joke) DO UPDATE SET last_used_at=excluded.last_used_at,
+                usage_count=usage_count+1,tags=excluded.tags;
+            UPDATE lore SET popularity=popularity+1,last_used=NEW.created WHERE chat=NEW.chat AND id=NEW.meme;
+        END""",
 )
 
 
 def install(db):
+    # Avoid dozens of redundant network round trips inside BEGIN IMMEDIATE on warm starts.
+    existing = {row[0] for row in db.execute("SELECT name FROM sqlite_schema").fetchall()}
+    if "save_batch" in existing:
+        db.execute("DROP TRIGGER save_batch")
+    if "learning_examples" in existing and not any(
+        row[1] == "batch_id" for row in db.execute("PRAGMA table_info(learning_examples)").fetchall()
+    ):
+        db.execute("ALTER TABLE learning_examples ADD COLUMN batch_id INTEGER")
     for sql in (*SCHEMA, *training.SCHEMA):
-        db.execute(sql)
+        name = re.search(r"IF NOT EXISTS (\w+)", sql)
+        if not name or name[1] not in existing:
+            db.execute(sql)
     if not any(row[1] == "source" for row in db.execute("PRAGMA table_info(votes)").fetchall()):
         db.execute("ALTER TABLE votes ADD COLUMN source TEXT NOT NULL DEFAULT 'reaction'")
+    if not any(row[1] == "stats" for row in db.execute("PRAGMA table_info(learned_batches)").fetchall()):
+        db.execute("ALTER TABLE learned_batches ADD COLUMN stats TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_pending ON learning_examples(chat,id) WHERE batch_id IS NULL")
     # Keep the existing public view name pointing at the current export schema.
     view = db.execute("SELECT sql FROM sqlite_schema WHERE type='view' AND name='learning_data'").fetchone()
-    if not view or "learning_data_v3" not in view[0]:
+    if not view or "e.batch_id" not in view[0]:
         db.execute("DROP VIEW IF EXISTS learning_data")
-        db.execute("CREATE VIEW learning_data AS SELECT * FROM learning_data_v3")
+        db.execute("""CREATE VIEW learning_data AS SELECT v.*,e.batch_id FROM learning_data_v3 v
+                      JOIN learning_examples e ON e.id=v.id""")
     install_analytics(db)
-    db.execute("DELETE FROM media_cache WHERE updated<?", (int(time.time()) - 30 * DAY,))
-    db.execute("DELETE FROM memories WHERE expires>0 AND expires<=?", (int(time.time()),))
 
 
 class StateStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
         self.autocommit_returning = database.autocommit_returning
+        self.idempotent_returning = database.idempotent_returning
+        self.cleanup = database.cleanup
         self.clock = clock
 
     def groups(self):
@@ -188,16 +236,18 @@ class StateStore:
                     SELECT fingerprint FROM deliveries WHERE chat=? AND created>? AND fingerprint!=''
                     ORDER BY created DESC LIMIT 40)
                 UNION ALL SELECT 'learned',notes,NULL,NULL,NULL,NULL,NULL,NULL FROM (
-                    SELECT notes FROM learned_batches WHERE chat=? ORDER BY id DESC LIMIT 12)
+                    SELECT notes FROM learned_batches WHERE chat=? AND notes!='[]' ORDER BY id DESC LIMIT 100)
                 UNION ALL SELECT 'humor',topic,phrase,occasion,note,NULL,NULL,NULL FROM (
                     SELECT topic,phrase,occasion,note FROM group_humor WHERE chat=? ORDER BY updated DESC LIMIT 40)
-                UNION ALL SELECT 'rating',d.intent,d.action,d.tone,d.gif_uid,sum(v.score),NULL,NULL FROM (
-                    SELECT chat,message,intent,action,tone,gif_uid FROM deliveries WHERE chat=? AND created>=?
-                    AND action IN ('reply','gif','sticker') ORDER BY created DESC,message DESC LIMIT ?) d
-                    JOIN votes v ON v.chat=d.chat AND v.message=d.message GROUP BY d.chat,d.message
+                UNION ALL SELECT 'rating',intent,action,tone,gif_uid,score,NULL,NULL FROM (
+                    SELECT d.intent,d.action,d.tone,d.gif_uid,sum(v.score) AS score
+                    FROM deliveries d JOIN votes v USING(chat,message)
+                    WHERE d.chat=? AND (d.chat<0 OR d.created>=?) AND d.action IN ('reply','gif','sticker')
+                    GROUP BY d.chat,d.message HAVING sum(v.score)!=0 ORDER BY d.created DESC,d.message DESC LIMIT ?)
             """, (chat, owner, chat, owner, now, chat, chat, now - 7 * DAY, chat,
                   chat, chat, now - 30 * DAY, FEEDBACK_LIMIT)).fetchall()
         result = Recall()
+        batches = []
         for kind, *data in rows:
             if kind == "style":
                 result.style = Style(**json.loads(data[0]))
@@ -206,7 +256,7 @@ class StateStore:
             elif kind == "meme":
                 result.memes.append(Meme(*data))
             elif kind == "learned":
-                result.learned.extend(json.loads(data[0]))
+                batches.append(json.loads(data[0]))
             elif kind == "humor":
                 result.learned.append(dict(kind="humor", topic=data[0] or None, phrase=data[1],
                                            keywords=data[2], note=data[3]))
@@ -214,6 +264,7 @@ class StateStore:
                 result.feedback.add(*data[:5])
             else:
                 result.fingerprints.add(data[0])
+        result.learned.extend(confirmed_notes(batches))
         return result
 
     def cached(self, chat, kind, uid):
@@ -224,13 +275,10 @@ class StateStore:
 
     def cache(self, chat, kind, uid, file_id, about=""):
         now = int(self.clock())
-        with self.connection(write=True) as db:
-            db.execute("INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?)",
-                       (chat, kind, uid, file_id, about[:300], now))
-            db.execute("DELETE FROM media_cache WHERE updated<?", (now - 30 * DAY,))
-            db.execute("""DELETE FROM media_cache WHERE chat=? AND kind=? AND uid IN (
-                SELECT uid FROM media_cache WHERE chat=? AND kind=? ORDER BY updated DESC,rowid DESC
-                LIMIT -1 OFFSET 256)""", (chat, kind, chat, kind))
+        self.idempotent_returning("media_cache", """
+            INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?) RETURNING 1
+        """, (chat, kind, uid, file_id, about[:300], now))
+        self.cleanup(now)
 
     def evict(self, chat, kind, uid):
         with self.connection(write=True) as db:
@@ -285,34 +333,36 @@ class StateStore:
             db.execute("DELETE FROM animations WHERE chat=? AND uid=?", (chat, uid))
 
     def record(self, chat, message, joke, meme, fingerprint, tags, *, action="reply", intent="",
-               tone="", uid="", elapsed_ms=None, retried=False, example=None):
-        now = int(self.clock())
-        with self.connection(write=True) as db:
-            inserted = db.execute("""
-                INSERT OR IGNORE INTO deliveries
-                  (chat,message,joke,meme,fingerprint,created,action,intent,tone,gif_uid,elapsed_ms,retried)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING message
-            """, (chat, message, joke, meme, fingerprint, now, action, intent, tone, uid, elapsed_ms,
-                  int(retried))).fetchall()
-            if not inserted:
-                return
-            if example and chat < 0 and message > 0 and action in {"reply", "gif", "sticker"}:
-                training.save_example(db, chat, message, now, example, action, intent, tone, joke, meme, elapsed_ms)
-            if joke:
-                db.execute("""
-                    INSERT INTO joke_stats(chat,joke,last_used_at,usage_count,tags) VALUES (?,?,?,1,?)
-                    ON CONFLICT(chat,joke) DO UPDATE SET last_used_at=excluded.last_used_at,
-                    usage_count=usage_count+1, tags=excluded.tags
-                """, (chat, joke, now, tags))
-            if meme:
-                db.execute("UPDATE lore SET popularity=popularity+1,last_used=? WHERE chat=? AND id=?",
-                           (now, chat, meme))
-            db.execute("DELETE FROM deliveries WHERE created<?", (now - 30 * DAY,))
+               tone="", uid="", elapsed_ms=None, retried=False, example=None, created=None):
+        now = int(self.clock()) if created is None else created
+        eligible = example and chat < 0 and message > 0 and action in {"reply", "gif", "sticker"}
+        if not eligible:
+            reason = "private" if chat >= 0 else "no_sent_message" if message <= 0 else "ineligible"
+            log.info("db.skip learning_examples reason=%s action=%s message=%s", reason, action, message)
+        content = (example.author, example.prompt, example.answer, example.media) if eligible else (None,) * 4
+        # The unique key guards all side effects, even if the previous response was lost.
+        rows = self.idempotent_returning("delivery", """
+            INSERT INTO delivery_input
+            SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,
+                   CASE WHEN NOT EXISTS(SELECT 1 FROM learning_examples WHERE chat=? AND message=?) THEN ? END,
+                   ?,?,?
+            WHERE NOT EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=?)
+            RETURNING author IS NOT NULL
+        """, (chat, message, joke, meme, fingerprint, now, action, intent, tone, uid, elapsed_ms,
+              int(retried), tags, chat, message, *content, chat, message))
+        if not rows:
+            log.info("db.skip deliveries.INSERT=0 reason=duplicate message=%s", message)
+            return
+        log.info("db.delivery deliveries.INSERT=1 learning_examples.INSERT=%s message=%s action=%s "
+                 "intent=%s joke=%s meme=%s retried=%s elapsed_ms=%s",
+                 rows[0][0], message, action, intent, joke or 0, meme or 0, int(retried), elapsed_ms)
+        self.cleanup(now)
 
     def reaction_counts(self, chat, message, counts, changed, seq):
         with self.connection() as db:
             if not db.execute("SELECT 1 FROM learning_examples WHERE chat=? AND message=?",
                               (chat, message)).fetchone():
+                log.info("db.skip learning_reaction_counts reason=no_pending_example message=%s", message)
                 return False
         with self.connection(write=True) as db:
             return training.save_counts(db, chat, message, counts, changed, seq)
@@ -328,7 +378,7 @@ class StateStore:
             accepted = db.execute("""
                 INSERT INTO reply_feedback(chat,message,actor,reply_id,kind,score,changed,seq)
                 SELECT ?,?,?,?,?,?,?,? WHERE (
-                    EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=? AND created>=?
+                    EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=? AND (chat<0 OR created>=?)
                         AND action IN ('reply','gif','sticker'))
                     OR EXISTS(SELECT 1 FROM learning_examples WHERE chat=? AND message=?))
                 AND (?!=0 OR EXISTS(SELECT 1 FROM reply_feedback
@@ -340,6 +390,7 @@ class StateStore:
             """, (chat, message, actor, reply_id, kind, score, changed, seq,
                   chat, message, cutoff, chat, message, score, chat, message, actor, reply_id)).fetchall()
             if not accepted:
+                log.info("db.skip reply_feedback reason=unmatched_or_stale message=%s", message)
                 return False
             self._apply_vote(db, chat, message, actor, None, cutoff)
             return True
@@ -350,17 +401,29 @@ class StateStore:
         now = int(self.clock())
         with self.connection() as db:
             live, archived = db.execute("""
-                SELECT EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=? AND created>=?),
+                SELECT EXISTS(SELECT 1 FROM deliveries WHERE chat=? AND message=? AND (chat<0 OR created>=?)),
                        EXISTS(SELECT 1 FROM learning_examples WHERE chat=? AND message=?)
             """, (chat, message, now - 30 * DAY, chat, message)).fetchone()
         if not (live or archived):
+            log.info("db.skip votes learning_reactions reason=no_delivery_or_example message=%s", message)
             return False
+        if not archived:
+            log.info("db.skip learning_reactions reason=no_pending_example message=%s", message)
+        if not live:
+            log.info("db.skip votes reason=no_live_delivery message=%s", message)
         with self.connection(write=True) as db:
             if archived:
                 if emojis is None:
                     emojis = ["👍" if score > 0 else "👎"] if score else []
                 if not training.save_reaction(db, chat, message, actor, score, emojis, changed or now, seq):
-                    return
+                    # The batch may have finished between the read and BEGIN. A live
+                    # delivery can still receive a vote even if its example is gone.
+                    pending = db.execute("SELECT 1 FROM learning_examples WHERE chat=? AND message=?",
+                                         (chat, message)).fetchone()
+                    if pending or not live:
+                        log.info("db.skip learning_reactions reason=stale_or_removed message=%s", message)
+                        return False
+                    log.info("db.skip learning_reactions reason=batch_completed message=%s", message)
             if not live:
                 return archived
             self._apply_vote(db, chat, message, actor, score, now - 30 * DAY)
@@ -373,7 +436,7 @@ class StateStore:
             SELECT d.joke,d.meme,coalesce(v.score,0),v.source,coalesce(t.score,0)
             FROM deliveries d LEFT JOIN votes v ON d.chat=v.chat AND d.message=v.message AND v.actor=?
             LEFT JOIN reply_feedback t ON t.chat=d.chat AND t.message=d.message AND t.actor=?
-            WHERE d.chat=? AND d.message=? AND d.created>=?
+            WHERE d.chat=? AND d.message=? AND (d.chat<0 OR d.created>=?)
         """, (actor, actor, chat, message, cutoff)).fetchone()
         if not row:
             return

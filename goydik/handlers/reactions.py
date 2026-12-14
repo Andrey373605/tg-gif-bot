@@ -63,9 +63,11 @@ class ReactionTracker:
             return
         await self.wait_for_deliveries()
         try:
-            await asyncio.to_thread(store.record_reply_feedback, msg.chat_id, parent.message_id,
-                                    msg.from_user.id, msg.message_id, feedback,
-                                    int((msg.edit_date or msg.date).timestamp()), update.update_id)
+            matched = await asyncio.to_thread(store.record_reply_feedback, msg.chat_id, parent.message_id,
+                                              msg.from_user.id, msg.message_id, feedback,
+                                              int((msg.edit_date or msg.date).timestamp()), update.update_id)
+            log.info("feedback.reply message=%s matched=%s kind=%s edited=%s", parent.message_id,
+                     matched, feedback.kind if feedback else "neutral", bool(update.edited_message))
         except StorageError:
             log.warning("Could not save text feedback for message %s", parent.message_id, exc_info=True)
 
@@ -92,11 +94,11 @@ class ReactionTracker:
         self.received += 1
         await self.wait_for_deliveries()
         try:
-            if await asyncio.to_thread(save):
+            matched = bool(await asyncio.to_thread(save))
+            if matched:
                 self.matched += 1
-                log.info("Matched reaction update for message %s", message)
-            else:
-                log.debug("No matching reply or superseded reaction for message %s", message)
+            log.info("feedback.reaction message=%s anonymous=%s matched=%s received=%s total_matched=%s errors=%s",
+                     message, bool(update.message_reaction_count), matched, self.received, self.matched, self.errors)
         except StorageError:
             self.errors += 1
             log.warning("Could not save reaction for message %s", message, exc_info=True)

@@ -33,6 +33,7 @@ class MediaIndex:
             value, expires = self.local[key]
             if expires > time.time():
                 self.local.move_to_end(key)
+                log.info("media.cache kind=%s hit=memory", kind)
                 return value
             del self.local[key]
         if self.store:
@@ -40,9 +41,11 @@ class MediaIndex:
                 cached = await asyncio.to_thread(self.store.cached, *key)
                 if cached:
                     self.remember(key, cached[:2], cached[2])
+                    log.info("media.cache kind=%s hit=database", kind)
                     return cached[:2]
             except StorageError:
-                log.warning("Media cache unavailable")
+                log.warning("media.cache kind=%s error=read", kind)
+        log.info("media.cache kind=%s hit=none", kind)
 
     async def put(self, chat, kind, uid, file_id, about=""):
         key = chat, kind, uid
@@ -51,7 +54,7 @@ class MediaIndex:
             try:
                 await asyncio.to_thread(self.store.cache, *key, file_id, about)
             except StorageError:
-                log.warning("Media metadata cached in memory only")
+                log.warning("media.cache kind=%s saved=memory_only reason=write_failed", kind)
 
     async def evict(self, chat, kind, uid):
         key = chat, kind, uid

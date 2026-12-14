@@ -48,7 +48,8 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         model.summarize.return_value = "Сводка"
         with tempfile.TemporaryDirectory() as tmp, patch.object(HTTPXRequest, "do_request", telegram_api), \
                 patch.object(bot, "model_from_env", return_value=model):
-            env = {"GOYDIK_DB_PATH": str(Path(tmp) / "bot.sqlite3"), "JOKE_ADMIN_CHAT_ID": "11"}
+            env = {"GOYDIK_DB_PATH": str(Path(tmp) / "bot.sqlite3"), "JOKE_ADMIN_CHAT_ID": "11",
+                   "GOYDIK_OUTBOX_DIR": str(Path(tmp) / "outbox")}
             app = bot.build_app("42:test", env=env)
             async with app:
                 await app.post_init(app)

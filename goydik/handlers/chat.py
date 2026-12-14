@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+import traceback
 from dataclasses import dataclass, field
 
 from telegram import Chat, Update
@@ -97,7 +98,7 @@ class ChatHandlers:
             await self.service.library.save(target, anim.file_id, anim.file_unique_id,
                                             anim.file_size or 0, anim.mime_type or "video/mp4", hint)
             gif = self.service.gifs.find(target, anim.file_unique_id)
-            if not hint and not gif["about"]:
+            if gif and not hint and not gif["about"]:
                 await self.learn(context.bot, target, gif)
                 gif = self.service.gifs.find(target, anim.file_unique_id)
             if not gif:
@@ -112,11 +113,14 @@ class ChatHandlers:
         if store is None:
             return
         after = None
+        attempted = 0
         while batch := await asyncio.to_thread(store.undescribed_animations, after):
             for chat, gif in batch:
+                attempted += 1
                 await self.learn(bot, chat, gif, existing=True)
                 after = (chat, gif["uid"])
                 await asyncio.sleep(BACKFILL_SPACING)
+        log.info("gif.backfill attempted=%s pending_writes=%s", attempted, len(self.service.library.pending))
 
     async def backfill(self, bot):
         await asyncio.sleep(BACKFILL_DELAY)
@@ -153,13 +157,17 @@ class ChatHandlers:
                 return sent, item
             except BadRequest as error:
                 if not any(term in str(error).lower() for term in ("file_id", "file identifier", "file reference", "file_reference")):
+                    log.warning("telegram.fallback action=gif reason=bad_request")
                     break
+                log.info("telegram.fallback action=gif reason=expired_reference")
                 await self.service.library.discard(msg.chat_id, item["uid"])
-            except TelegramError:
+            except TelegramError as error:
+                log.warning("telegram.fallback action=gif reason=%s", type(error).__name__)
                 break
         return None, None
 
     async def goydik_command(self, update: Update, context: Context):
+        started = time.monotonic()
         msg = update.message
         replied = msg.reply_to_message
         mark = await self.media_mark(context, replied) if replied else None
@@ -167,7 +175,7 @@ class ChatHandlers:
         if not text:
             await msg.reply_text(GOYDIK_USAGE)
             return
-        await self.talk(msg, text, context, author, note)
+        await self.talk(msg, text, context, author, note, started=started)
 
     async def group_goydik(self, update: Update, context: Context):
         """In groups Гойдик answers when the bot is tagged ('@goydik_bot как дела')
@@ -176,6 +184,7 @@ class ChatHandlers:
         username = context.bot.username
         if not (mentions_bot(msg, username) or replies_to_goydik(msg, username)):
             return  # someone else was tagged or answered
+        started = time.monotonic()
         text = strip_mention(msg.text or msg.caption, username)
         mark = await self.media_mark(context, msg)
         if mark:
@@ -187,7 +196,7 @@ class ChatHandlers:
         # A reply with just a sticker or photo: tell Гойдик what it was
         text = text or describe_message(msg, username)
         # Just "@bot" with nothing else: Гойдик reacts to being called
-        await self.talk(msg, text or CALLED_EMPTY, context, author, note)
+        await self.talk(msg, text or CALLED_EMPTY, context, author, note, started=started)
 
     async def private_text(self, update: Update, context: Context):
         msg = update.message
@@ -196,46 +205,56 @@ class ChatHandlers:
             return
         await self.talk(msg, strip_mention(msg.text, context.bot.username) or CALLED_EMPTY, context)
 
-    async def talk(self, msg, text, context, author=None, note=None):
+    async def talk(self, msg, text, context, author=None, note=None, *, started=None):
         if self.service is None:
             await msg.reply_text(GOYDIK_ASLEEP)
             return
         memory = context.chat_data.conversation
         question = question_from(msg, context.bot.username, msg.chat.type != Chat.PRIVATE, author, text, note)
-        started = time.monotonic()
+        if started is None:
+            started = time.monotonic()
 
         def elapsed():
             return round((time.monotonic() - started) * 1000)
 
         async def outcome(action):
             # Silence, errors and reactions don't generate a message ID of their own.
+            log.info("chat.outcome action=%s elapsed_ms=%s", action, elapsed())
             await self.service.record(msg.chat_id, -msg.message_id, Reply("", action=action, intent=""), elapsed())
 
+        log.info("chat.start message=%s group=%s parent=%s prep_ms=%s", msg.message_id,
+                 question.in_group, question.parent is not None, elapsed())
         try:
             async with typing(context.bot, msg.chat_id, question.topic):
                 reply = await self.service.answer(memory, question)
-        except GoydikError as error:
-            await msg.reply_text(str(error))
-            await outcome("error")
-            return
-        except Exception:
-            log.exception("goydik failed")
-            await msg.reply_text("гойдик упал под стол, попробуй чуть позже 😵")
+        except Exception as error:
+            frame = traceback.extract_tb(error.__traceback__)[-1]
+            log.warning("chat.failed stage=answer error=%s function=%s line=%s elapsed_ms=%s",
+                        type(error).__name__, frame.name, frame.lineno, elapsed())
+            try:
+                await msg.reply_text(str(error) if isinstance(error, GoydikError)
+                                     else "гойдик упал под стол, попробуй чуть позже 😵")
+            except TelegramError as send_error:
+                log.warning("telegram.failed action=error reason=%s", type(send_error).__name__)
             await outcome("error")
             return
         if reply is None:
             await outcome("silence")
             return
+        log.info("chat.ready action=%s intent=%s elapsed_ms=%s", reply.action, reply.intent, elapsed())
         if reply.reaction:
             try:
-                if await msg.set_reaction(reply.reaction):
-                    actual = Reply("", action="reaction", intent=reply.intent, retried=reply.retried)
-                    await self.service.delivered(memory, msg.chat_id, question.topic, -msg.message_id, actual, elapsed())
-                    if reply.memory_candidate and self.basic.admin.private_admin(msg.chat, msg.from_user):
-                        await self.settings.suggest(msg, reply.memory_candidate)
-                    return
-            except TelegramError:
-                pass
+                reacted = await msg.set_reaction(reply.reaction)
+            except TelegramError as error:
+                reacted = False
+                log.warning("telegram.fallback action=reaction reason=%s", type(error).__name__)
+            if reacted:
+                actual = Reply("", action="reaction", intent=reply.intent, retried=reply.retried)
+                log.info("telegram.sent action=reaction elapsed_ms=%s", elapsed())
+                await self.service.delivered(memory, msg.chat_id, question.topic, -msg.message_id, actual, elapsed())
+                if reply.memory_candidate and self.basic.admin.private_admin(msg.chat, msg.from_user):
+                    await self.settings.suggest(msg, reply.memory_candidate)
+                return
         with context.chat_data.reactions.delivery():
             await self.send_reply(msg, context, question, reply, elapsed)
 
@@ -246,8 +265,8 @@ class ChatHandlers:
             try:
                 sent = await msg.reply_sticker(reply.sticker)
                 said = "[стикер]"
-            except TelegramError:
-                pass
+            except TelegramError as error:
+                log.warning("telegram.fallback action=sticker reason=%s", type(error).__name__)
         elif reply.gif:
             sent, selected = await self.send_gif(msg, reply)
             if sent:
@@ -258,9 +277,16 @@ class ChatHandlers:
                     self.schedule_description(context, msg.chat_id, selected)
         if not sent:
             said = reply.text or ("Не получилось отправить гифку. Кинь другую в чат." if reply.gif else "понял")
-            sent = await msg.reply_text(said)
+            try:
+                sent = await msg.reply_text(said)
+            except TelegramError as error:
+                log.warning("telegram.failed action=reply reason=%s elapsed_ms=%s", type(error).__name__, elapsed())
+                await self.service.record(msg.chat_id, -msg.message_id, Reply("", action="error", intent=reply.intent),
+                                          elapsed())
+                return
             if reply.action != "reply":
                 reply = Reply(said, intent=reply.intent, retried=reply.retried, memory_candidate=reply.memory_candidate)
+        log.info("telegram.sent message=%s action=%s elapsed_ms=%s", sent.message_id, reply.action, elapsed())
         if question.in_group:
             memory.remember(sent.message_id, "Гойдик", said, topic=question.topic, parent=msg.message_id)
         example = None
@@ -273,6 +299,10 @@ class ChatHandlers:
                 media = sent.sticker.emoji or ""
             example = Example.from_turn(question.sender.telegram_id, question.caller_text,
                                         sent.text or sent.caption or "", media)
+            if example is None:
+                log.info("db.filter learning_examples reason=sensitive_or_missing_author message=%s", sent.message_id)
+        elif question.in_group:
+            log.info("db.filter learning_examples reason=protected_forwarded_or_sender message=%s", sent.message_id)
         await self.service.delivered(memory, msg.chat_id, question.topic, sent.message_id, reply, elapsed(), example)
         if reply.memory_candidate and self.basic.admin.private_admin(msg.chat, msg.from_user):
             await self.settings.suggest(msg, reply.memory_candidate)
@@ -302,8 +332,8 @@ class ChatHandlers:
                 about = await self.service.describe_photo(
                     msg.chat_id, photo.file_id, photo.file_unique_id, msg.caption or "", download,
                 )
-        except Exception:
-            log.warning("couldn't describe media", exc_info=True)
+        except Exception as error:
+            log.warning("media.description kind=%s error=%s", kind, type(error).__name__)
             about = None
         if not about:
             return f"[{kind}]"

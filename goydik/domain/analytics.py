@@ -45,6 +45,21 @@ class ReactionStats(NamedTuple):
     rated_pending: int
 
 
+class QueueStats(NamedTuple):
+    groups: int
+    total: int
+    mature: int
+    max_mature: int
+    ready_groups: int
+    oldest_s: int
+    rated: int
+    batches: int
+    empty: int
+    last_batch: int | None
+    last_notes: int | None
+    archived: int
+
+
 class MediaStats(NamedTuple):
     gifs: int
     described: int

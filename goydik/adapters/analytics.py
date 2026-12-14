@@ -2,7 +2,7 @@
 import time
 from hashlib import sha256
 
-from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, Ranking, ReactionStats
+from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, QueueStats, Ranking, ReactionStats
 from goydik.domain.feedback import FEEDBACK_LIMIT, MIN_RATED, Signal
 from goydik.domain.memory import DAY
 from goydik.domain.routing import Attempt, HORIZON, WINDOW
@@ -38,14 +38,12 @@ def install_analytics(db):
     db.execute("CREATE INDEX IF NOT EXISTS all_deliveries ON deliveries(created)")
     db.execute(ATTEMPTS)
     db.execute("CREATE INDEX IF NOT EXISTS attempt_recent ON model_attempts(created)")
-    cutoff = int(time.time()) - 30 * DAY
-    db.execute("DELETE FROM model_attempts WHERE created<?", (cutoff,))
-    db.execute("DELETE FROM deliveries WHERE created<?", (cutoff,))
 
 
 class AnalyticsStore:
     def __init__(self, database, clock=time.time):
         self.connection = database.connection
+        self.idempotent_returning = database.idempotent_returning
         self.clock = clock
 
     def since(self, days):
@@ -56,9 +54,8 @@ class AnalyticsStore:
             return
         slots = ",".join(["(?,?,?,?,?,?,?,?)"] * len(batch))
         values = [int(value) if isinstance(value, bool) else value for sample in batch for value in sample]
-        with self.connection(write=True) as db:
-            db.execute(f"INSERT OR IGNORE INTO model_attempts VALUES {slots}", values)
-            db.execute("DELETE FROM model_attempts WHERE created<?", (self.since(30),))
+        self.idempotent_returning("metrics", f"INSERT OR IGNORE INTO model_attempts VALUES {slots} RETURNING 1",
+                                  values)
 
     def recent_attempts(self):
         with self.connection() as db:
@@ -98,7 +95,7 @@ class AnalyticsStore:
                        count(*),
                        count(*) FILTER (WHERE v.reactions!='[]')
                 FROM learning_examples e JOIN learning_data_v3 v ON v.id=e.id
-                WHERE e.chat=?
+                WHERE e.chat=? AND e.batch_id IS NULL
             """, (chat, self.since(30), chat)).fetchone()
         return ReactionStats(*row)
 
@@ -150,21 +147,41 @@ class AnalyticsStore:
     def learning_counts(self):
         with self.connection() as db:
             return db.execute("""SELECT (SELECT count(*) FROM group_humor),
-                (SELECT count(*) FROM learned_notes), (SELECT count(*) FROM learning_examples)""").fetchone()
+                (SELECT count(*) FROM learned_notes),
+                (SELECT count(*) FROM learning_examples WHERE batch_id IS NULL)""").fetchone()
+
+    def queue_stats(self, size, min_age):
+        now = int(self.clock())
+        with self.connection() as db:
+            row = db.execute("""
+                WITH pending AS (
+                    SELECT chat,count(*) AS total,sum(created<=?) AS mature,min(created) AS oldest
+                    FROM learning_examples WHERE batch_id IS NULL GROUP BY chat)
+                SELECT count(*),coalesce(sum(total),0),coalesce(sum(mature),0),
+                       coalesce(max(mature),0),count(*) FILTER(WHERE mature>=?),
+                       coalesce(?-min(oldest),0),
+                       (SELECT count(*) FROM learning_data WHERE batch_id IS NULL AND reactions!='[]'),
+                       (SELECT count(*) FROM learned_batches),
+                       (SELECT count(*) FROM learned_batches WHERE notes='[]'),
+                       (SELECT created FROM learned_batches ORDER BY id DESC LIMIT 1),
+                       (SELECT json_array_length(notes) FROM learned_batches ORDER BY id DESC LIMIT 1),
+                       (SELECT count(*) FROM learning_examples WHERE batch_id IS NOT NULL)
+                FROM pending
+            """, (now - min_age, size, now)).fetchone()
+        return QueueStats(*row)
 
     def adaptations(self):
         # Same rolling window as recall, grouped within each chat before combining totals.
         with self.connection() as db:
             rows = db.execute("""
-                WITH recent AS (
-                    SELECT chat,message,action,intent,tone,gif_uid,row_number() OVER (
-                        PARTITION BY chat ORDER BY created DESC,message DESC) AS position
-                    FROM deliveries WHERE created>=? AND action IN ('reply','gif','sticker')),
-                rated AS (
+                WITH scored AS (
                     SELECT d.chat,d.intent,d.action,d.tone,d.gif_uid,
+                        row_number() OVER (PARTITION BY d.chat ORDER BY d.created DESC,d.message DESC) AS position,
                         CASE WHEN sum(v.score)>0 THEN 1 ELSE -1 END AS direction
-                    FROM recent d JOIN votes v ON d.chat=v.chat AND d.message=v.message
-                    WHERE d.position<=? GROUP BY d.chat,d.message HAVING sum(v.score)!=0),
+                    FROM deliveries d JOIN votes v USING(chat,message)
+                    WHERE (d.chat<0 OR d.created>=?) AND d.action IN ('reply','gif','sticker')
+                    GROUP BY d.chat,d.message HAVING sum(v.score)!=0),
+                rated AS (SELECT * FROM scored WHERE position<=?),
                 signals AS (
                     SELECT 'tone' AS kind,count(*) AS rated,sum(direction) AS balance FROM rated
                     WHERE tone!='' AND action='reply' AND intent NOT IN ('gif','sticker') GROUP BY chat,intent,tone

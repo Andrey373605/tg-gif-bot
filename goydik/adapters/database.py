@@ -1,17 +1,20 @@
 """SQLite and Turso storage for jokes."""
 import json
+import logging
 import re
 import sqlite3
 import time
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
-from contextlib import closing, contextmanager, suppress
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
+from threading import RLock
 
 from goydik.adapters.state import install
 from goydik.application.ports import StorageError
 from goydik.domain.dialogue import topics, words
+from goydik.domain.memory import DAY
 from goydik.domain.jokes import (
     USERNAME, Identity, Profile, build_context, discussion_person, match_identity, match_name,
     name_key, profile_patterns, resolve, username_key, validate_alias, validate_body, validate_priority,
@@ -21,10 +24,57 @@ ROOT = Path(__file__).resolve().parents[2]
 PEOPLE_FILE = ROOT / "people.txt"
 DEFAULT_DB = ROOT / "goydik.sqlite3"
 PAGE_SIZE = 10
+log = logging.getLogger(__name__)
+WRITE_SQL = re.compile(
+    r"^\s*(?:WITH\b.*?\)\s*)?(INSERT(?: OR (?:IGNORE|REPLACE))? INTO|UPDATE|DELETE FROM)\s+(\w+)",
+    re.I | re.S,
+)
+
+
+class WriteLog:
+    """Keep only DML metadata. RETURNING counts may change when the caller drains the cursor."""
+
+    def __init__(self, db):
+        self.db = db
+        self.writes = []
+        self.statements = 0
+        self.last = "open"
+
+    def execute(self, sql, parameters=()):
+        self.statements += 1
+        self.last = sql.split(maxsplit=1)[0].upper()
+        match = WRITE_SQL.match(sql)
+        if not match:
+            return self.db.execute(sql, parameters)
+        verb, table = match.groups()
+        action = verb.split()[0].upper()
+        if "REPLACE" in verb.upper():
+            action = "REPLACE"
+        elif action == "INSERT" and "ON CONFLICT" in sql.upper():
+            action = "UPSERT"
+        self.writes.append((table, action, None))
+        cursor = self.db.execute(sql, parameters)
+        self.writes[-1] = (table, action, cursor)
+        return cursor
+
+    def summary(self):
+        entries = []
+        for table, action, cursor in self.writes:
+            if table in {"delivery_input", "batch_input"}:
+                # INSTEAD OF triggers always report zero direct row changes.
+                entries.append(f"trigger={table}")
+                continue
+            count = None
+            with suppress(Exception):
+                count = getattr(cursor, "rowcount", None)
+            rows = count if isinstance(count, int) and count >= 0 else "?"
+            entries.append(f"{table}.{action}={rows}")
+        return " ".join(entries)
 
 
 class TursoError(sqlite3.OperationalError):
     """A Turso database operation failed."""
+    reason = "unknown"
 
 
 def turso_error(operation, error):
@@ -40,7 +90,28 @@ def turso_error(operation, error):
         ("network", ("connection", "dns", "transport", "stream", "socket")),
     )
     reason = next((name for name, terms in labels if any(term in message for term in terms)), "unknown")
-    return TursoError(f"Turso {operation} failed ({type(error).__name__}, {reason}).")
+    failure = TursoError(f"Turso {operation} failed ({type(error).__name__}, {reason}).")
+    failure.reason = reason
+    failure.operation = operation
+    return failure
+
+
+def retry_transient(operation, run):
+    """Only for idempotent operations, with a fresh connection on each attempt."""
+    for attempt, delay in enumerate((0.25, 1.0, None), 1):
+        try:
+            result = run()
+        except StorageError as error:
+            reason = getattr(error.__cause__, "reason", None)
+            if delay is None or reason not in {"busy", "network", "timeout", "transaction closed"}:
+                raise
+            log.warning("db.retry operation=%s reason=%s attempt=%s wait_ms=%s",
+                        operation, reason, attempt, int(delay * 1000))
+            time.sleep(delay)
+        else:
+            if attempt > 1:
+                log.info("db.recovered operation=%s attempt=%s", operation, attempt)
+            return result
 
 
 class TursoConnection:
@@ -56,7 +127,7 @@ class TursoConnection:
 
     def execute(self, sql, parameters=()):
         try:
-            return self.db.execute(sql, tuple(parameters))
+            return TursoCursor(self.db.execute(sql, tuple(parameters)))
         except Exception as error:
             operation = sql.split(maxsplit=1)[0].upper()
             raise turso_error(operation, error) from None
@@ -74,7 +145,32 @@ class TursoConnection:
             raise turso_error("rollback", error) from None
 
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        except Exception as error:
+            raise turso_error("close", error) from None
+
+
+class TursoCursor:
+    """Some driver errors surface only when the result is consumed."""
+
+    def __init__(self, cursor):
+        self.cursor = cursor
+
+    def __getattr__(self, name):
+        return getattr(self.cursor, name)
+
+    def fetchone(self):
+        try:
+            return self.cursor.fetchone()
+        except Exception as error:
+            raise turso_error("fetch", error) from None
+
+    def fetchall(self):
+        try:
+            return self.cursor.fetchall()
+        except Exception as error:
+            raise turso_error("fetch", error) from None
 
 
 def named_rows(cursor):
@@ -109,14 +205,54 @@ class JokeStore:
         self.seed = seed
         self.turso_url = turso_url
         self.turso_token = turso_token
+        self._writer = RLock()
+        self._next_cleanup = 0
 
     @contextmanager
-    def connection(self, *, write=False):
+    def connection(self, *, write=False, atomic=False):
+        audit = None
+        changes = ""
+        backend = "turso" if self.turso_url else "sqlite"
+        started = time.monotonic()
+        wait_ms = 0
         try:
-            with self._connection(write=write) as db:
-                yield db
-        except sqlite3.Error as error:
-            raise StorageError("Database operation failed") from error
+            # Keep short remote writes from competing with our own open transactions.
+            with self._writer if self.turso_url and (write or atomic) else nullcontext():
+                wait_ms = round((time.monotonic() - started) * 1000)
+                with self._connection(write=write) as db:
+                    audit = WriteLog(db)
+                    yield audit
+                    changes = audit.summary()
+        except BaseException as error:
+            if (audit and audit.writes) or isinstance(error, sqlite3.Error):
+                targets = " ".join(f"{t}.{a}" for t, a, _ in audit.writes) if audit else ""
+                log.warning("%s backend=%s error=%s reason=%s stage=%s operations=%s ms=%d wait_ms=%d",
+                            "db.write unconfirmed" if write or atomic or targets else "db.read failed",
+                            backend, type(error).__name__, getattr(error, "reason", "unknown"),
+                            getattr(error, "operation", audit.last if audit else "open"), targets or "-",
+                            (time.monotonic() - started) * 1000, wait_ms)
+            elif write and isinstance(error, ValueError):
+                log.info("db.skip reason=validation_before_write")
+            if isinstance(error, sqlite3.Error):
+                raise StorageError("Database operation failed") from error
+            raise
+        ms = round((time.monotonic() - started) * 1000)
+        if changes or ms >= 1000:
+            log.info("%s backend=%s ms=%s wait_ms=%s statements=%s %s",
+                     "db.write committed" if changes else "db.slow", backend, ms, wait_ms,
+                     audit.statements, changes or audit.last)
+
+    def log_counts(self):
+        with self.connection() as db:
+            tables = [name for name, in db.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name"
+            ).fetchall() if not name.startswith("sqlite_") and re.fullmatch(r"[a-zA-Z_]\w*", name)]
+            if not tables:
+                return
+            query = " UNION ALL ".join(f'SELECT count(*) FROM "{table}"' for table in tables)
+            counts = db.execute(query).fetchall()
+        log.info("db.rows backend=%s %s", "turso" if self.turso_url else "sqlite",
+                 " ".join(f"{name}={row[0]}" for name, row in zip(tables, counts)))
 
     @contextmanager
     def _connection(self, *, write):
@@ -136,18 +272,40 @@ class JokeStore:
                     db.rollback()
                 raise
 
-    def autocommit_returning(self, sql, parameters):
+    def autocommit_returning(self, sql, parameters, *, foreign_keys=False):
         """One atomic DML statement. Drain RETURNING before closing the connection."""
-        with self.connection() as db:
-            cursor = db.execute(sql, parameters)
-            try:
-                return cursor.fetchall()
-            except ValueError as error:
-                raise turso_error("fetch", error) from None
+        with self.connection(atomic=True) as db:
+            if foreign_keys:
+                db.execute("PRAGMA foreign_keys = ON")
+            return db.execute(sql, parameters).fetchall()
+
+    def idempotent_returning(self, operation, sql, parameters, *, foreign_keys=False):
+        return retry_transient(operation, lambda: self.autocommit_returning(sql, parameters, foreign_keys=foreign_keys))
 
     def initialize(self):
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+        retry_transient("initialize", self._initialize)
+        self.cleanup(int(time.time()))
+
+    def cleanup(self, now):
+        """Expiry is best effort. A failed DELETE must never roll back a delivery or schema."""
+        if now < self._next_cleanup:
+            return
+        self._next_cleanup = now + 1800
+        try:
+            with self.connection(atomic=True) as db:
+                db.execute("PRAGMA foreign_keys = ON")
+                # Group votes remain available for adaptation and /forgetme.
+                db.execute("DELETE FROM deliveries WHERE chat>=0 AND created<?", (now - 30 * DAY,))
+                for table, field in (("model_attempts", "created"), ("media_cache", "updated")):
+                    db.execute(f"DELETE FROM {table} WHERE {field}<?", (now - 30 * DAY,))
+                db.execute("DELETE FROM memories WHERE expires>0 AND expires<=?", (now,))
+        except StorageError:
+            self._next_cleanup = now + 60
+            log.warning("db.cleanup deferred retry_after_s=60")
+
+    def _initialize(self):
         query = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('people', 'jokes')"
         with self.connection(write=True) as db:
             if db.execute(query).fetchone()[0] == 2:

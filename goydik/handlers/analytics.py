@@ -3,14 +3,17 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatMemberStatus
 from telegram.error import TelegramError
 
+from goydik.application.consolidation import BATCH_SIZE, MAX_BATCH_SIZE, MIN_AGE_SECONDS
 from goydik.application.metrics import ModelMetrics
 from goydik.application.ports import ModelInfo, Reports, StorageError
 from goydik.domain.routing import TASKS
+from goydik.domain.memory import LOCAL
 from goydik.handlers.joke_admin import JokeAdmin
 from goydik.handlers.joke_menu import render
 
@@ -120,16 +123,28 @@ class AnalyticsHandlers:
             rows = await asyncio.to_thread(self.reports.model_stats, days, task)
             lines += models(rows, order, task)
         elif page == "learning":
-            humor, notes, pending = await asyncio.to_thread(self.reports.learning_counts)
+            humor, notes, _ = await asyncio.to_thread(self.reports.learning_counts)
+            queue = await asyncio.to_thread(self.reports.queue_stats, BATCH_SIZE, MIN_AGE_SECONDS)
             lines += [f"Сейчас в памяти групп — {humor} местных шуток из разговоров участников",
-                      f"Заметок из диалогов с ботом — {notes} · в очереди диалогов — {pending}",
-                      "\nФорматы ответов"]
+                      f"Заметок из диалогов с ботом — {notes} · в очереди диалогов — {queue.total}",
+                      f"С откликами в очереди — {queue.rated} · обработано и сохранено — {queue.archived}",
+                      f"Максимум в одной группе — {queue.max_mature} · партия от {BATCH_SIZE} до {MAX_BATCH_SIZE}",
+                      f"Групп с готовой партией — {queue.ready_groups}",
+                      f"Партий в базе — {queue.batches}, из них без заметок — {queue.empty}"]
+            if queue.last_batch is not None:
+                date = datetime.fromtimestamp(queue.last_batch, LOCAL)
+                lines.append(f"Последняя партия — {date:%d.%m %H:%M} по Минску, заметок — {queue.last_notes}")
+            if self.model is None:
+                lines.append("Разбор остановлен, Gemini не настроен.")
+            elif queue.ready_groups and not self.model.model_order("learning"):
+                lines.append("Разбор отложен, все модели обучения на паузе.")
+            lines.append("\nФорматы ответов")
             for row in await asyncio.to_thread(self.reports.rankings, days, "formats"):
                 lines.append(f"{ACTIONS[row.label]} · оценено {row.rated}/{row.uses} · 👍 {row.positive} · 👎 {row.negative}")
             lines += ["\nТон текстовых ответов"]
             lines += ranked(await asyncio.to_thread(self.reports.rankings, days, "tones"))
             learned = await asyncio.to_thread(self.reports.adaptations)
-            lines += ["\nТекущие настройки по чатам и ситуациям за 30 дней",
+            lines += ["\nАдаптация по последним 500 оценённым ответам в каждой группе",
                       f"Тон чаще выбирается в {learned.tones_up} случаях, реже в {learned.tones_down}",
                       f"Гифки чаще — {learned.faster} · реже — {learned.slower}",
                       f"Гифок с низкой оценкой — {learned.suppressed}"]

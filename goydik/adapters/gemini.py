@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from base64 import b64encode
@@ -14,6 +15,7 @@ from goydik.application.metrics import ModelMetrics
 from goydik.application.ports import GoydikError, Reply
 from goydik.domain.conversation import question_line
 from goydik.domain.memory import allowed_candidate
+from goydik.domain.training import MAX_NOTES
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +75,7 @@ class Gemini:
         self.models = tuple(dict.fromkeys(m.strip() for m in models if m.strip()))
         self.learning_model = learning_model.strip()
         self.busy_until = {}
+        self.quota_until = {}
         self.prompts = Prompts()
         self.client = httpx.AsyncClient(
             timeout=TIMEOUT, transport=transport, headers={"x-goog-api-key": api_key},
@@ -93,7 +96,10 @@ class Gemini:
         )
         body = request_body(system, payload, ANSWER_SCHEMA, temperature=0.35 if plan.intent in PROTECTED else 1.05)
         answer = await self.generate(body, answer_parser(plan, gifs))
-        if answer and answer.action == "reply" and answer.intent not in PROTECTED and plan.intent not in PROTECTED:
+        if answer and answer.action == "reply" and (
+            (answer.intent not in PROTECTED and plan.intent not in PROTECTED)
+            or answer.intent == plan.intent == "question"
+        ):
             answer = answer._replace(tone=mood)
         if trace is not None:
             trace.update(kind=answer.intent if answer else "bait", mood=mood)
@@ -105,8 +111,12 @@ class Gemini:
         return await self.generate(body, parse_summary, task="summary")
 
     async def consolidate(self, turns):
+        size = min(MAX_NOTES, max(3, (len(turns) + 7) // 8))
+        schema = {**LEARNING_SCHEMA, "properties": {"items": {
+            **LEARNING_SCHEMA["properties"]["items"], "maxItems": size,
+        }}}
         body = request_body(self.prompts.parts["learn"], json.dumps(turns, ensure_ascii=False),
-                            LEARNING_SCHEMA, temperature=0.2)
+                            schema, temperature=0.2)
         return await self.generate(body, parse_learning, task="learning")
 
     async def interpret_jokes(self, cases):
@@ -147,19 +157,26 @@ class Gemini:
         busy = {model for model, until in self.busy_until.items() if until > now}
         models = self.task_models(task)
         if task == "learning":
-            return [m for m in models if m not in busy]
-        return self.metrics.order(models, task, busy)
+            order = [m for m in models if m not in busy]
+        else:
+            order = self.metrics.order(models, task, busy)
+        return [m for m in order if self.quota_until.get(m, 0) <= now]
 
     async def generate(self, body, parse, *, task="reply"):
         """Ask models[0]; if it fails, or is silent for HEDGE_AFTER seconds, ask the next one too.
         The first proper answer wins, the rest are cancelled."""
         queue = self.model_order(task)
+        log.info("model.queue task=%s order=%s", task, ",".join(queue) or "paused")
         if not queue:
             raise GoydikError(TIRED)
         running = set()
         error = BROKEN
 
         def start_next():
+            while queue and self.quota_until.get(queue[0], 0) > time.monotonic():
+                queue.pop(0)
+            if not queue:
+                return
             model = queue.pop(0)
             # Only generationConfig is modified by model-specific retries.
             request = {**body, "generationConfig": body["generationConfig"].copy()}
@@ -213,7 +230,6 @@ class Gemini:
         url = API_URL.format(model=model)
         if model == PRIMARY_MODEL:
             body["generationConfig"].pop("temperature", None)  # Hydrogen uses its own sampling settings
-        started = time.monotonic()
         try:
             r = await self.client.post(url, json=body)
             if r.status_code == 400 and "thinking" in r.text.lower():
@@ -226,22 +242,26 @@ class Gemini:
             self.busy_until[model] = time.monotonic() + BUSY_FOR
             raise TryNext(SLOW, "timeout")
         except httpx.TransportError as e:
-            log.warning("gemini (model %s) connection failed: %r", model, e)
+            log.warning("model.network model=%s error=%s", model, type(e).__name__)
             raise TryNext(BROKEN, "network")
 
         if r.status_code in RETRY_STATUSES:
-            reason, wait = error_info(r)
+            daily, wait = retry_info(r)
             pause = max(BUSY_FOR, wait or 0)
-            self.busy_until[model] = time.monotonic() + pause
-            log.warning("gemini %s (model %s), asking it last for %ds: %s", r.status_code, model, pause, reason)
+            until = time.monotonic() + pause
+            self.busy_until[model] = max(until, self.busy_until.get(model, 0))
+            if daily and r.status_code == 429:
+                self.quota_until[model] = max(until, self.quota_until.get(model, 0))
+            log.warning("model.pause model=%s status=%s seconds=%d daily_quota=%s",
+                        model, r.status_code, pause, daily)
             raise TryNext(TIRED, str(r.status_code))
         if r.status_code == 404:
-            log.error("gemini 404, no model %s: %s", model, error_info(r)[0])
+            log.error("model.missing model=%s status=404", model)
             self.busy_until[model] = time.monotonic() + BUSY_FOR
             raise TryNext(BROKEN, "404")
         if r.status_code != 200:
             # 400 "User location is not supported" and the like: another model won't help
-            log.error("gemini %s (model %s): %s", r.status_code, model, error_info(r)[0])
+            log.error("model.failed model=%s status=%s", model, r.status_code)
             raise GoydikError(BROKEN)
         try:
             data = r.json()
@@ -249,9 +269,13 @@ class Gemini:
             raise TryNext(BROKEN) from None
         if not isinstance(data, dict):
             raise TryNext(BROKEN)
-        answer = parse(data)
-        log.info("answered by %s in %.1fs", model, time.monotonic() - started)
-        return answer
+        usage = data.get("usageMetadata")
+        if isinstance(usage, dict):
+            counts = {key: value for key, value in usage.items() if type(value) is int}
+            log.info("model.tokens model=%s prompt=%s answer=%s thinking=%s total=%s", model,
+                     counts.get("promptTokenCount"), counts.get("candidatesTokenCount"),
+                     counts.get("thoughtsTokenCount"), counts.get("totalTokenCount"))
+        return parse(data)
 
 
 def parse_learning(data):
@@ -396,27 +420,32 @@ def tidy(text):
     return text[:MAX_REPLY]
 
 
-def error_info(r):
-    """(one-line reason, seconds Google asks to wait or None) from a Gemini error response."""
+def retry_info(r):
+    """Keep only quota type and retry timing. Error bodies may echo private input."""
     try:
-        err = r.json().get("error") or {}
+        data = r.json()
     except ValueError:
-        return r.text[:200].replace("\n", " "), None
-    reason = (err.get("message") or "").split("\n")[0][:200]
+        return False, None
+    err = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(err, dict) or not isinstance(err.get("details"), list):
+        return False, None
     wait, daily = None, False
     for detail in err.get("details") or []:
-        kind = detail.get("@type", "")
+        if not isinstance(detail, dict):
+            continue
+        kind = str(detail.get("@type", ""))
         if kind.endswith("RetryInfo"):
             try:
-                wait = float(detail.get("retryDelay", "").rstrip("s"))
+                delay = float(str(detail.get("retryDelay", "")).rstrip("s"))
+                if math.isfinite(delay):
+                    wait = delay
             except ValueError:
                 pass
-        if kind.endswith("QuotaFailure"):
-            quotas = [v.get("quotaId", "") for v in detail.get("violations") or []]
-            reason += f" [{', '.join(quotas)}]"
+        if kind.endswith("QuotaFailure") and isinstance(detail.get("violations"), list):
+            quotas = [str(v.get("quotaId", "")) for v in detail["violations"] if isinstance(v, dict)]
             daily = daily or any("PerDay" in q for q in quotas)
     if daily:
         # Daily free quota is over: no point asking this model again soon,
         # whatever retryDelay says
         wait = max(wait or 0, DAILY_QUOTA_PAUSE)
-    return reason, wait
+    return daily, wait

@@ -187,7 +187,8 @@ class FeedbackTests(WithDatabase):
         self.assertEqual(report.elapsed_ms, 1000)
         self.assertEqual(self.stats.rankings(7, "tones")[0].uses, 3)
         self.now += 31 * DAY
-        self.assertFalse(self.state.recall(-1, 0).feedback.tones)
+        self.assertTrue(self.state.recall(-1, 0).feedback.tones)
+        self.assertFalse(self.stats.overview(30).actions)
 
     async def test_learned_gif_preferences_and_explicit_style(self):
         model = AsyncMock()

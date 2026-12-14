@@ -1,10 +1,13 @@
 """Only the current group utterance and the actually delivered answer enter the archive."""
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from goydik.domain.dialogue import topics, words
 from goydik.domain.group_humor import normalized
 from goydik.domain.memory import SENSITIVE
+
+MAX_NOTES = 8
 
 
 @dataclass(frozen=True)
@@ -26,7 +29,7 @@ def clean_notes(items):
     if not isinstance(items, list):
         return None
     notes = []
-    for item in items[:3]:
+    for item in items[:MAX_NOTES]:
         if not isinstance(item, dict):
             return None
         kind, keywords, note = (item.get(key) for key in ("kind", "keywords", "note"))
@@ -39,6 +42,21 @@ def clean_notes(items):
             if candidate not in notes:
                 notes.append(candidate)
     return notes
+
+
+def confirmed_notes(batches):
+    """Count independent batches, never variants from the same model response."""
+    counts = Counter()
+    result = []
+    for group in batches:
+        keys = set()
+        for item in group:
+            key = item["kind"], normalized(item["note"])
+            if key[1]:
+                keys.add(key)
+            result.append((key, item))
+        counts.update(keys)
+    return [dict(item, confirmations=counts[key]) if counts[key] > 1 else item for key, item in result]
 
 
 def matching_notes(notes, text, *, humor, topic=None, explain=False):
@@ -64,7 +82,8 @@ def matching_notes(notes, text, *, humor, topic=None, explain=False):
         hits = 2 * len(keys & words(terms)) + len(themes & topics(terms))
         if hits:
             seen.add(note)
-            ranked.append((hits, note))
+            ranked.append((hits, min(5, item.get("confirmations", 1)), note))
     if local:
         return [max(local, key=lambda x: x[:3])[3]]
-    return [note for _, note in sorted(ranked, reverse=True)[:3]]
+    # More independent confirmations break ties. Stable sorting favors newer notes.
+    return [note for _, _, note in sorted(ranked, key=lambda x: x[:2], reverse=True)[:3]]

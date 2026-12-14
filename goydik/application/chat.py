@@ -47,6 +47,7 @@ class ChatService:
     state: StateRepository | None = None
     library: GifLibrary = field(default_factory=lambda: GifLibrary(None))
     index: MediaIndex | None = None
+    learning_wake: asyncio.Event | None = None
 
     def __post_init__(self):
         if self.index is None:
@@ -98,6 +99,7 @@ class ChatService:
     async def answer(self, memory: Conversation, q: Question) -> Reply | None:
         intent = intent_for(q.caller_text or q.text)
         if intent == "bait":
+            log.info("chat.silence reason=bait")
             memory.forget(q.message_id)
             return None
         if q.note:
@@ -137,6 +139,7 @@ class ChatService:
                 )
 
         if want_gif and not choices:
+            log.info("chat.fallback reason=no_gif_candidates group=%s", q.in_group)
             if q.in_group and any(not g["about"].strip() for g in self.gifs.choices(q.chat_id)):
                 return Reply("Пока нет подходящей гифки с описанием. Попробуй чуть позже.", intent="gif")
             return Reply("Пока нет подходящих гифок. Кинь одну в чат, и я смогу её использовать." if q.in_group
@@ -165,6 +168,9 @@ class ChatService:
             suggest=can_suggest and target == sender_id and style.suggestions and (not safe or intent == "support"),
             suggest_lore=can_suggest and not safe and q.in_group and recurring_phrase(q.text, lines),
         )
+        log.info("chat.plan intent=%s history=%s jokes=%s facts=%s learned=%s lore=%s gifs=%s prefer_gif=%s "
+                 "stickers=%s fingerprints=%s", intent, len(lines), len(plan.joke_ids), len(plan.memories),
+                 len(learned), len(plan.lore), len(choices), prefer, len(stickers), len(recall.fingerprints))
 
         async def generate():
             try:
@@ -175,6 +181,7 @@ class ChatService:
             except GoydikError:
                 if not want_gif:
                     raise
+                log.info("chat.fallback reason=gif_model_error")
                 reply = Reply("")
             return select_format(reply, plan, choices) if reply is not None else None
 
@@ -188,11 +195,13 @@ class ChatService:
         reply = await generate()
         retried = repeated(reply)
         if retried:
+            log.info("chat.retry reason=repeated_idea")
             plan.previous.append(reply.idea)
             reply = await generate()
             if repeated(reply):
                 reply = Reply("понял", action="reaction", reaction="👍") if q.in_group else Reply("понял")
         if reply is None:
+            log.info("chat.silence reason=model")
             memory.forget(q.message_id)
             return None
         if not q.in_group:
@@ -213,14 +222,17 @@ class ChatService:
         if not self.state:
             return
         try:
-            await asyncio.to_thread(
+            saved = await asyncio.to_thread(
                 self.state.record, chat, message, next(iter(reply.used_joke_ids), None),
                 reply.lore_id, fingerprint(reply.idea), reply.tags, action=reply.action, intent=reply.intent,
                 tone=reply.tone, uid=reply.gif["uid"] if reply.gif else "",
                 elapsed_ms=elapsed_ms, retried=reply.retried, example=example,
             )
+            if saved is not False and example and self.learning_wake is not None:
+                self.learning_wake.set()
         except StorageError:
-            log.warning("Could not save response metadata", exc_info=True)
+            log.error("db.delivery unconfirmed message=%s action=%s example=%s elapsed_ms=%s",
+                      message, reply.action, example is not None, elapsed_ms)
 
     async def describe_gif(self, chat_id, file_id, uid, size, mime_type, hint, download, *, existing=False):
         return await self.library.describe(self.model, chat_id, file_id, uid, size, mime_type, hint, download,
@@ -238,6 +250,8 @@ class ChatService:
             about = await self.model.describe_photo(await download(file_id), "image/jpeg", "")
             if not SENSITIVE.search(about):
                 await self.index.put(chat_id, "photo", uid, file_id, about)
+            else:
+                log.info("db.filter media_cache kind=photo reason=sensitive")
             return about
 
 

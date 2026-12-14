@@ -76,6 +76,32 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("send failed")
         self.assertFalse(tracker.pending)
 
+    def test_database_logs_commit_skip_counts_autocommit_and_rollback_without_content(self):
+        private = "private-example-do-not-log"
+        with self.assertLogs("goydik.adapters", level="INFO") as logs:
+            self.send(52, prompt=private)
+            self.send(52, prompt=private)
+            self.store.save_animation(-1, dict(id=private, uid=private, about=private))
+            self.db.log_counts()
+            with self.assertRaises(RuntimeError), self.db.connection(write=True) as db:
+                db.execute("DELETE FROM learning_examples")
+                raise RuntimeError(private)
+        output = "\n".join(logs.output)
+        self.assertNotIn(private, output)
+        self.assertIn("deliveries.INSERT=1 learning_examples.INSERT=1", output)
+        self.assertIn("deliveries.INSERT=0", output)
+        self.assertIn("reason=duplicate", output)
+        self.assertIn("animations.UPSERT=1", output)
+        self.assertIn("learning_examples=1", output)
+        self.assertIn("unconfirmed", output)
+        self.assertNotIn("learning_examples.DELETE=1", output)
+        self.assertEqual(len(list(self.archive.rows())), 1)
+        with self.assertLogs("goydik.adapters", level="INFO") as invalid:
+            with self.assertRaises(ValueError):
+                self.store.style(-1, 1, "подколы", "999")
+        self.assertIn("validation_before_write", invalid.output[0])
+        self.assertNotIn("unconfirmed", str(invalid.output))
+
     def test_short_replies_and_ambiguous_feedback(self):
         for text in ("хахахаха", "АХАХ!", "ахах ахах", "😂🤣", "ору", "разъебал", "Хорош!",
                      "гениально", "жиза", "в точку"):
@@ -138,14 +164,15 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(AnalyticsStore(self.db).overview(1).positive, 2)
         self.now += 31 * DAY
         self.send(30)
-        row, = self.archive.rows(rated=True)
-        self.assertEqual(row["score"], 1)
+        self.assertEqual([row["score"] for row in self.archive.rows(rated=True)], [1, 1])
         self.assertTrue(self.archive.finish_batch(-1, [2], []))
         with self.db.connection() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM reply_feedback").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM reply_feedback").fetchone()[0], 2)
+        self.store.forget(-1, 5)
+        self.assertFalse(list(self.archive.rows(rated=True)))
 
-    async def test_learning_keeps_pending_on_failure_then_removes_only_the_processed_rows(self):
-        for i in range(1, BATCH_SIZE + 1):
+    async def test_learning_keeps_pending_on_failure_then_archives_only_the_processed_rows(self):
+        for i in range(1, BATCH_SIZE):
             self.send(i, prompt="снова чайник", answer="это новичок")
         self.send(1, chat=-2)
         self.store.vote(-1, 1, 15, 1, emojis=["👍"])
@@ -153,17 +180,18 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         worker = Consolidator(self.archive, model)
         self.assertFalse(await worker.once())
         model.consolidate.assert_not_awaited()
-        self.now += MIN_AGE_SECONDS + 1
-        self.send(BATCH_SIZE + 1)
+        self.send(BATCH_SIZE)
         model.consolidate.side_effect = GoydikError("quota")
         with self.assertRaises(GoydikError):
             await worker.once()
-        self.assertEqual(len(list(self.archive.rows(chat=-1))), BATCH_SIZE + 1)
+        self.assertEqual(len(list(self.archive.rows(chat=-1))), BATCH_SIZE)
         model.consolidate.side_effect = None
         model.consolidate.return_value = [{"kind": "humor", "keywords": "чайник", "note": "Новичков называют чайниками."}]
         self.assertTrue(await worker.once())
         self.assertEqual(model.consolidate.await_args.args[0][0]["score"], 1)
-        self.assertEqual(len(list(self.archive.rows(chat=-1))), 1)
+        self.assertEqual(len(list(self.archive.rows(chat=-1))), BATCH_SIZE)
+        self.assertTrue(all(row["batch_id"] for row in self.archive.rows(chat=-1)))
+        self.assertIsNone(self.archive.pending_batch(BATCH_SIZE, MIN_AGE_SECONDS))
         self.assertEqual(len(list(self.archive.rows(chat=-2))), 1)
         self.assertEqual(self.store.recall(-1, 12).learned, model.consolidate.return_value)
         self.assertFalse(self.store.recall(-2, 12).learned)
@@ -174,7 +202,7 @@ class TrainingTests(unittest.IsolatedAsyncioTestCase):
         await service.answer(Conversation(), question)
         self.assertEqual(model.ask.await_args.kwargs["plan"].learned, ["Новичков называют чайниками."])
         with self.db.connection() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM learning_reactions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM learning_reactions").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT source_count FROM learned_notes").fetchone()[0], BATCH_SIZE)
 
     def test_learning_does_not_restore_erased_source_rows(self):
