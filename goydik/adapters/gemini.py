@@ -69,16 +69,20 @@ class TryNext(Exception):
 
 class Gemini:
     def __init__(self, api_key, preferred="", fallbacks=DEFAULT_FALLBACK, *, transport=None, metrics=None,
-                 learning_model=""):
+                 learning_model="", extra_keys=()):
         self.metrics = metrics or ModelMetrics()
         models = [PRIMARY_MODEL, preferred, *fallbacks.split(",")]
         self.models = tuple(dict.fromkeys(m.strip() for m in models if m.strip()))
         self.learning_model = learning_model.strip()
         self.busy_until = {}
         self.quota_until = {}
+        self._keys = tuple(dict.fromkeys((api_key, *extra_keys)))
+        self._key_until = {}
+        self._active_key = {}
+        log.info("model.keys count=%d", len(self._keys))
         self.prompts = Prompts()
         self.client = httpx.AsyncClient(
-            timeout=TIMEOUT, transport=transport, headers={"x-goog-api-key": api_key},
+            timeout=TIMEOUT, transport=transport,
             limits=httpx.Limits(keepalive_expiry=60, max_keepalive_connections=8),
         )
 
@@ -180,7 +184,7 @@ class Gemini:
             model = queue.pop(0)
             # Only generationConfig is modified by model-specific retries.
             request = {**body, "generationConfig": body["generationConfig"].copy()}
-            running.add(asyncio.create_task(self._measured(model, request, parse, task, bool(running))))
+            running.add(asyncio.create_task(self._try_keys(model, request, parse, task, bool(running))))
 
         start_next()
         try:
@@ -205,11 +209,27 @@ class Gemini:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
 
-    async def _measured(self, model, body, parse, task, parallel):
+    async def _try_keys(self, model, body, parse, task, parallel):
+        start = self._active_key.get(model, 0)
+        for offset in range(len(self._keys)):
+            slot = (start + offset) % len(self._keys)
+            if self._key_until.get((model, slot), 0) > time.monotonic():
+                continue
+            if self._active_key.get(model, 0) != slot:
+                self._active_key[model] = slot
+                log.info("model.key_switch model=%s task=%s slot=%d", model, task, slot + 1)
+            try:
+                return await self._measured(model, body, parse, task, parallel, slot)
+            except TryNext as error:
+                if error.outcome != "429":
+                    raise
+        raise TryNext(TIRED, "429")
+
+    async def _measured(self, model, body, parse, task, parallel, slot):
         started = time.monotonic()
         outcome = "error"
         try:
-            result = await self._attempt(model, body, parse)
+            result = await self._attempt(model, body, parse, slot)
             outcome = "ok"
             return result
         except asyncio.CancelledError:
@@ -225,18 +245,19 @@ class Gemini:
             elapsed = round(1000 * (time.monotonic() - started))
             self.metrics.observe(task, model, elapsed, outcome, model != self.task_models(task)[0], parallel)
 
-    async def _attempt(self, model, body, parse):
+    async def _attempt(self, model, body, parse, slot):
         """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""
         url = API_URL.format(model=model)
+        headers = {"x-goog-api-key": self._keys[slot]}
         if model == PRIMARY_MODEL:
             body["generationConfig"].pop("temperature", None)  # Hydrogen uses its own sampling settings
         try:
-            r = await self.client.post(url, json=body)
+            r = await self.client.post(url, json=body, headers=headers)
             if r.status_code == 400 and "thinking" in r.text.lower():
                 # This model doesn't know the level: ask with its defaults
                 log.warning("model %s rejected thinkingLevel=%s, retrying without it", model, THINKING_LEVEL)
                 body["generationConfig"].pop("thinkingConfig", None)
-                r = await self.client.post(url, json=body)
+                r = await self.client.post(url, json=body, headers=headers)
         except httpx.TimeoutException:
             log.warning("gemini (model %s) didn't answer in %ss", model, TIMEOUT)
             self.busy_until[model] = time.monotonic() + BUSY_FOR
@@ -248,10 +269,23 @@ class Gemini:
         if r.status_code in RETRY_STATUSES:
             daily, wait = retry_info(r)
             pause = max(BUSY_FOR, wait or 0)
-            until = time.monotonic() + pause
+            retry_after = r.headers.get("Retry-After", "").strip()
+            if re.fullmatch(r"[0-9]{1,10}", retry_after):
+                pause = max(pause, int(retry_after))
+            now = time.monotonic()
+            until = now + pause
+            if r.status_code == 429:
+                pair = (model, slot)
+                self._key_until[pair] = max(until, self._key_until.get(pair, 0))
+                log.warning("model.key_pause model=%s slot=%d status=429 seconds=%d daily_quota=%s",
+                            model, slot + 1, pause, daily)
+                # Only pause the model when every key is cooling down.
+                until = min(self._key_until.get((model, i), 0) for i in range(len(self._keys)))
+                if until <= now:
+                    raise TryNext(TIRED, "429")
+                self.quota_until[model] = until
+                pause = math.ceil(until - now)
             self.busy_until[model] = max(until, self.busy_until.get(model, 0))
-            if daily and r.status_code == 429:
-                self.quota_until[model] = max(until, self.quota_until.get(model, 0))
             log.warning("model.pause model=%s status=%s seconds=%d daily_quota=%s",
                         model, r.status_code, pause, daily)
             raise TryNext(TIRED, str(r.status_code))

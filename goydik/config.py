@@ -1,6 +1,7 @@
 """Construct configured adapters at the process boundary."""
 import logging
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -24,10 +25,12 @@ def read_env():
 
 
 def model_from_env(env, *, metrics=None):
-    key = env.get("GEMINI_API_KEY")
-    if not key:
+    keys = list(dict.fromkeys(key for name in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
+                              for key in re.split(r"[,;\s]+", env.get(name, "")) if key))
+    if not keys:
         return None
-    return Gemini(key, env.get("GEMINI_MODEL", ""), env.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK),
+    return Gemini(keys[0], env.get("GEMINI_MODEL", ""), env.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK),
+                  extra_keys=keys[1:],
                   metrics=metrics, learning_model=env.get("GEMINI_LEARNING_MODEL", ""))
 
 

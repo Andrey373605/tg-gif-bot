@@ -6,6 +6,7 @@ from unittest.mock import patch
 import httpx
 
 from goydik.adapters import gemini
+from goydik.config import model_from_env
 
 
 def response(**answer):
@@ -14,6 +15,58 @@ def response(**answer):
 
 
 class GeminiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_key_configuration(self):
+        self.assertIsNone(model_from_env({"GEMINI_API_KEYS": ", ; "}))
+        for env, expected in [
+            ({"GEMINI_API_KEYS": " a,b; c\na"}, ("a", "b", "c")),
+            ({"GEMINI_API_KEY": " b ", "GEMINI_API_KEYS": "a,b"}, ("b", "a")),
+        ]:
+            model = model_from_env(env)
+            self.addAsyncCleanup(model.close)
+            self.assertEqual(model._keys, expected)
+
+    async def test_learning_retries_same_batch_and_keeps_working_key(self):
+        calls = []
+
+        def respond(request):
+            calls.append((request.headers["x-goog-api-key"], request.content))
+            if len(calls) == 1:
+                return httpx.Response(429)
+            if len(calls) == 2:
+                return httpx.Response(400, text="thinking unsupported")
+            return response(items=[])
+
+        model = gemini.Gemini("secret1", extra_keys=["secret2"], learning_model="teacher",
+                              transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(model.close)
+        with self.assertLogs("goydik", level="INFO") as logs:
+            for _ in range(2):
+                await model.consolidate([{"prompt": "hello"}] * 96)
+        self.assertEqual([key for key, _ in calls], ["secret1", "secret2", "secret2", "secret2"])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertNotIn("secret", " ".join(logs.output))
+        self.assertIn("model.key_switch", " ".join(logs.output))
+
+    async def test_exhausted_model_recovers_when_first_key_available(self):
+        calls = []
+
+        def respond(request):
+            key = request.headers["x-goog-api-key"]
+            primary = gemini.PRIMARY_MODEL in request.url.path
+            calls.append((primary, key))
+            if len(calls) <= 2:
+                return httpx.Response(429, headers={"Retry-After": "900" if key == "a" else "300"})
+            return response(summary="ok")
+
+        model = gemini.Gemini("a", extra_keys=["b"], fallbacks="reserve",
+                              transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(model.close)
+        with patch.object(gemini, "time") as clock:
+            for now in (10, 309, 311):
+                clock.monotonic.return_value = now
+                self.assertEqual(await model.summarize([]), "ok")
+        self.assertEqual(calls, [(True, "a"), (True, "b"), (False, "a"), (False, "a"), (True, "b")])
+
     def model(self, respond):
         model = gemini.Gemini("test-key", fallbacks="backup", transport=httpx.MockTransport(respond))
         self.addAsyncCleanup(model.close)

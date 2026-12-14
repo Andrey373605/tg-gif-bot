@@ -6,7 +6,7 @@ to check prompt.txt edits and the current SQLite joke topics.
     python -X utf8 try_goydik.py 3 7        only cases 3 and 7
     python -X utf8 try_goydik.py dialog     only the dialog (checks he doesn't repeat himself)
 
-The key is taken from GEMINI_API_KEY or from a .env file next to this script
+Keys are taken from GEMINI_API_KEY or GEMINI_API_KEYS in the environment or .env
 (a line GEMINI_API_KEY=...). Gemini doesn't serve some countries, there a VPN is needed.
 """
 import asyncio
@@ -116,12 +116,12 @@ async def dialog(model, jokes):
 
 async def main(args):
     env = read_env()
-    if not env.get("GEMINI_API_KEY"):
-        sys.exit(f"Нет GEMINI_API_KEY: задай переменную окружения или положи её в {ENV_FILE}")
-    jokes = store_from_env(env)
-    await asyncio.to_thread(jokes.initialize)
     model = model_from_env(env)
+    if model is None:
+        sys.exit(f"Задай GEMINI_API_KEY или GEMINI_API_KEYS в окружении или в {ENV_FILE}")
     try:
+        jokes = store_from_env(env)
+        await asyncio.to_thread(jokes.initialize)
         if args != ["dialog"]:
             picked = {int(a) for a in args if a.isdigit()}
             for n, (who, text) in enumerate(CASES, 1):
