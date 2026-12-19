@@ -15,6 +15,7 @@ from goydik.application.metrics import ModelMetrics
 from goydik.application.ports import GoydikError, Reply
 from goydik.domain.conversation import question_line
 from goydik.domain.memory import allowed_candidate
+from goydik.domain.group_learning import KINDS as GROUP_KINDS, MAX_ITEMS
 from goydik.domain.training import MAX_NOTES
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,15 @@ GROUP_SCHEMA = {"type": "OBJECT", "required": ["items"], "properties": {
         "type": "OBJECT", "required": ["case", "phrase", "meaning", "when"], "properties": {
             "case": {"type": "INTEGER"}, "phrase": {"type": "STRING"},
             "meaning": {"type": "STRING"}, "when": {"type": "STRING"},
+        },
+    }},
+}}
+GROUP_LEARNING_SCHEMA = {"type": "OBJECT", "required": ["items"], "properties": {
+    "items": {"type": "ARRAY", "maxItems": MAX_ITEMS, "items": {
+        "type": "OBJECT", "required": ["kind", "key", "meaning", "when", "sources"], "properties": {
+            "kind": {"type": "STRING", "enum": list(GROUP_KINDS)},
+            "key": {"type": "STRING"}, "meaning": {"type": "STRING"}, "when": {"type": "STRING"},
+            "sources": {"type": "ARRAY", "minItems": 2, "maxItems": 6, "items": {"type": "INTEGER"}},
         },
     }},
 }}
@@ -127,6 +137,11 @@ class Gemini:
     async def interpret_jokes(self, cases):
         body = request_body(self.prompts.parts["group_humor"], json.dumps(cases, ensure_ascii=False),
                             GROUP_SCHEMA, temperature=0.2)
+        return await self.generate(body, parse_learning, task="learning")
+
+    async def study_group(self, messages, known):
+        payload = json.dumps(dict(messages=messages, known=known), ensure_ascii=False)
+        body = request_body(self.prompts.parts["group_learning"], payload, GROUP_LEARNING_SCHEMA, temperature=0.2)
         return await self.generate(body, parse_learning, task="learning")
 
     async def describe_gif(self, data, mime_type, hint=""):

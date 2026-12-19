@@ -147,23 +147,30 @@ class ChatService:
         can_suggest = bool(sender_id and not q.replied and not SENSITIVE.search(q.text))
         use_jokes = not safe and style.tease > 0 and not style.blocked(context.text)
         learned = []
+        group_style, group_facts, lore = {}, [], {}
         explain = intent == "question" and bool(re.search(
             r"\b(?:что (?:значит|означает|такое|за (?:мем|прикол))|объясни (?:мем|прикол|шутку))\b",
             q.caller_text or q.text, re.I,
         ))
-        if q.in_group and (not safe or explain):
+        if q.in_group and (not safe or intent == "question"):
             query = q.text
             if continues_joke(q.caller_text) and not q.note:
                 query = memory.recent_subject(q.message_id, q.topic, q.parent) or query
             if not style.blocked(query):
-                hints = matching_notes(recall.learned, query, humor=use_jokes, topic=q.topic, explain=explain)
-                learned = [line for line in hints if not style.blocked(line)]
+                group_facts = recall.shared_context(query)
+                if not safe:
+                    group_style = recall.shared_style()
+                if not safe or explain:
+                    hints = matching_notes(recall.learned, query, humor=use_jokes, topic=q.topic, explain=explain)
+                    learned = [line for line in hints if not style.blocked(line)]
+                    lore = recall.vocabulary(query, int(time.time()), explain=explain)
+        elif not q.in_group and not safe:
+            lore = recall.vocabulary(q.text, int(time.time()))
         plan = ReplyPlan(
             intent=intent, target_id=target, style=style, stickers=stickers, feedback=recall.feedback,
             joke_ids=context.joke_ids if use_jokes else (),
             memories=recall.relevant(q.text) if intent not in {"serious", "technical"} else [],
-            learned=learned,
-            lore={} if safe else recall.vocabulary(q.text, int(time.time())),
+            learned=learned, lore=lore, group_style=group_style, group_facts=group_facts,
             previous=list(memory.ideas.get(q.topic, ())), group=q.in_group, prefer_gif=prefer,
             suggest=can_suggest and target == sender_id and style.suggestions and (not safe or intent == "support"),
             suggest_lore=can_suggest and not safe and q.in_group and recurring_phrase(q.text, lines),

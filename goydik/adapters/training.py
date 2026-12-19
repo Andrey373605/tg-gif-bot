@@ -3,6 +3,7 @@ import json
 import time
 
 from goydik.domain.feedback import FEEDBACK_LIMIT, MIN_RATED
+from goydik.domain.group_learning import GROUP_STYLE_OWNER
 from goydik.domain.memory import DAY
 
 SCHEMA = (
@@ -121,14 +122,80 @@ class TrainingStore:
 
     def save_group_jokes(self, chat, notes):
         with self.connection(write=True) as db:
-            for item in notes:
-                db.execute("""INSERT INTO group_humor(chat,topic,phrase,occasion,note,updated)
-                    VALUES(?,?,?,?,?,?) ON CONFLICT(chat,topic,phrase) DO UPDATE SET
-                    occasion=excluded.occasion,note=excluded.note,updated=excluded.updated""",
-                           (chat, item["topic"] or 0, item["phrase"], item["when"], item["note"], int(self.clock())))
-            db.execute("""DELETE FROM group_humor WHERE rowid IN (
-                SELECT rowid FROM group_humor WHERE chat=? ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 40)""",
-                       (chat,))
+            self._write_jokes(db, chat, notes)
+
+    def _write_jokes(self, db, chat, notes):
+        for item in notes:
+            db.execute("""INSERT INTO group_humor(chat,topic,phrase,occasion,note,updated)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(chat,topic,phrase) DO UPDATE SET
+                occasion=excluded.occasion,note=excluded.note,updated=excluded.updated""",
+                       (chat, item["topic"] or 0, item["phrase"], item["when"], item["note"], int(self.clock())))
+        db.execute("""DELETE FROM group_humor WHERE rowid IN (
+            SELECT rowid FROM group_humor WHERE chat=? ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 40)""",
+                   (chat,))
+
+    def group_knowledge(self, chat):
+        """Only automatic observations from this group, never personal records."""
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT 'style',data,NULL FROM styles WHERE chat=? AND owner=?
+                UNION ALL SELECT 'memory',kind,body FROM (
+                    SELECT kind,body FROM memories WHERE chat=? AND owner=0 AND kind GLOB 'группа · *'
+                    AND expires>? ORDER BY created DESC LIMIT 12)
+                UNION ALL SELECT 'lore',name,meaning FROM (
+                    SELECT name,meaning FROM lore WHERE chat=? AND auto_updated>0 ORDER BY auto_updated DESC LIMIT 12)
+            """, (chat, GROUP_STYLE_OWNER, chat, int(self.clock()), chat)).fetchall()
+        known = {}
+        for kind, key, value in rows:
+            if kind == "style":
+                known[kind] = json.loads(key)
+            else:
+                known.setdefault(kind, {})[key.removeprefix("группа · ")] = value
+        return known
+
+    def save_insights(self, chat, items):
+        if chat >= 0:
+            raise ValueError("Group chat required")
+        now = int(self.clock())
+        counts = dict(memory=0, style=0, humor=0, lore=0)
+        jokes, style = [], {}
+        with self.connection(write=True) as db:
+            for item in items:
+                kind, key, meaning, when = (item[k] for k in ("kind", "key", "meaning", "when"))
+                if kind == "humor":
+                    jokes.append(dict(topic=item["topic"], phrase=key, when=when,
+                                      note=f"«{key}» — {meaning}. Уместно, когда {when}"))
+                elif kind == "style":
+                    style[key] = meaning
+                elif kind == "memory":
+                    db.execute("""INSERT INTO memories(chat,owner,kind,body,created,expires)
+                        VALUES(?,0,?,?,?,?) ON CONFLICT DO UPDATE SET
+                        body=excluded.body,created=excluded.created,expires=excluded.expires""",
+                               (chat, "группа · " + key, meaning, now, now + 60 * DAY))
+                elif kind == "lore":
+                    saved = db.execute("""INSERT INTO lore(chat,name,meaning,occasions,exclusions,auto_updated)
+                        VALUES(?,?,?,?,'серьёзный разговор',?) ON CONFLICT(chat,name) DO UPDATE SET
+                        meaning=excluded.meaning,occasions=excluded.occasions,auto_updated=excluded.auto_updated
+                        WHERE lore.auto_updated>0 RETURNING id""", (chat, key, meaning, when, now)).fetchone()
+                    if not saved:
+                        continue
+                else:
+                    raise ValueError("Unknown observation")
+                counts[kind] += 1
+            if jokes:
+                self._write_jokes(db, chat, jokes)
+            if style:
+                db.execute("""INSERT INTO styles(chat,owner,data) VALUES(?,?,?)
+                    ON CONFLICT(chat,owner) DO UPDATE SET data=json_patch(styles.data,excluded.data)""",
+                           (chat, GROUP_STYLE_OWNER, json.dumps(style, ensure_ascii=False)))
+            if counts["lore"]:
+                db.execute("""DELETE FROM lore WHERE id IN (SELECT id FROM lore WHERE chat=? AND auto_updated>0
+                    ORDER BY popularity DESC,auto_updated DESC,id DESC LIMIT -1 OFFSET 80)""", (chat,))
+            if counts["memory"]:
+                db.execute("""DELETE FROM memories WHERE id IN (SELECT id FROM memories
+                    WHERE chat=? AND owner=0 AND kind GLOB 'группа · *'
+                    ORDER BY created DESC,id DESC LIMIT -1 OFFSET 40)""", (chat,))
+        return counts
 
     def pending_batch(self, size, min_age, *, limit=None):
         cutoff = int(self.clock()) - min_age

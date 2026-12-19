@@ -38,12 +38,15 @@ class Sample:
     topic: int | None
     parent: int | None
     reactions: dict[int, tuple[int, int]] = field(default_factory=dict)
+    reviewed: bool = False
+    joke_checked: bool = False
 
 
 @dataclass
 class HumorWindow:
     samples: dict[int, Sample] = field(default_factory=dict)
     next_check: int = 0
+    next_review: int = 0
     revision: int = 0
 
     def observe(self, mid, author, text, created, topic=None, parent=None, *, edited=False):
@@ -97,7 +100,7 @@ class HumorWindow:
                 context[mid] = parent.text
                 if vote and line.author != parent.author and (vote.kind == "laugh" or vote.score < 0):
                     signals[line.parent or prev][line.author] = vote.score
-            if vote:
+            if vote or line.reviewed or line.joke_checked:
                 continue
             for key in sorted(phrase_keys(line.text)):
                 repeats[line.topic, key].append(mid)

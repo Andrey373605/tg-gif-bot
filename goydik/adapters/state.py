@@ -11,6 +11,7 @@ from goydik.application.ports import StorageError
 from goydik.domain.dialogue import Style
 from goydik.domain.feedback import FEEDBACK_LIMIT, ReplyFeedback
 from goydik.domain.gifs import MAX_SIZE, PER_CHAT
+from goydik.domain.group_learning import GROUP_STYLE_OWNER
 from goydik.domain.memory import DAY, KINDS, Fact, Meme, Recall, change_style, short
 from goydik.domain.training import confirmed_notes
 
@@ -24,13 +25,15 @@ SCHEMA = (
         kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
         UNIQUE(chat, owner, kind, body))""",
     "CREATE INDEX IF NOT EXISTS memory_owner ON memories(chat, owner, id DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS group_memory_key ON memories(chat,kind) WHERE owner=0 AND kind GLOB 'группа · *'",
     "CREATE INDEX IF NOT EXISTS memory_expiry ON memories(expires) WHERE expires>0",
     """CREATE TABLE IF NOT EXISTS styles (
         chat INTEGER, owner INTEGER, data TEXT NOT NULL, PRIMARY KEY(chat, owner))""",
     """CREATE TABLE IF NOT EXISTS lore (
         id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, name TEXT NOT NULL,
         meaning TEXT NOT NULL, occasions TEXT NOT NULL, exclusions TEXT NOT NULL,
-        popularity INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0, UNIQUE(chat, name))""",
+        popularity INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0, auto_updated INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(chat, name))""",
     """CREATE TABLE IF NOT EXISTS animations (
         chat INTEGER, uid TEXT, file_id TEXT NOT NULL, about TEXT NOT NULL, size INTEGER,
         mime TEXT, updated INTEGER NOT NULL, PRIMARY KEY(chat, uid))""",
@@ -109,6 +112,8 @@ def install(db):
             db.execute(sql)
     if not any(row[1] == "source" for row in db.execute("PRAGMA table_info(votes)").fetchall()):
         db.execute("ALTER TABLE votes ADD COLUMN source TEXT NOT NULL DEFAULT 'reaction'")
+    if "lore" in existing and not any(row[1] == "auto_updated" for row in db.execute("PRAGMA table_info(lore)").fetchall()):
+        db.execute("ALTER TABLE lore ADD COLUMN auto_updated INTEGER NOT NULL DEFAULT 0")
     if not any(row[1] == "stats" for row in db.execute("PRAGMA table_info(learned_batches)").fetchall()):
         db.execute("ALTER TABLE learned_batches ADD COLUMN stats TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS learning_pending ON learning_examples(chat,id) WHERE batch_id IS NULL")
@@ -134,6 +139,9 @@ class StateStore:
             rows = db.execute("""SELECT chat FROM deliveries WHERE chat<0
                 UNION SELECT chat FROM animations WHERE chat<0
                 UNION SELECT chat FROM styles WHERE chat<0
+                UNION SELECT chat FROM group_humor WHERE chat<0
+                UNION SELECT chat FROM lore WHERE chat<0
+                UNION SELECT chat FROM memories WHERE chat<0
                 UNION SELECT chat FROM learning_examples WHERE chat<0
                 ORDER BY chat LIMIT 50""").fetchall()
         return [row[0] for row in rows]
@@ -205,7 +213,7 @@ class StateStore:
             return db.execute("""
                 INSERT INTO lore(chat,name,meaning,occasions,exclusions) VALUES (?,?,?,?,?)
                 ON CONFLICT(chat,name) DO UPDATE SET meaning=excluded.meaning,
-                  occasions=excluded.occasions, exclusions=excluded.exclusions RETURNING id
+                  occasions=excluded.occasions, exclusions=excluded.exclusions, auto_updated=0 RETURNING id
             """, (chat, short(name, 48).casefold(), short(meaning, 120), short(when, 80), short(avoid, 80))).fetchone()[0]
 
     def delete_meme(self, chat, item):
@@ -227,8 +235,13 @@ class StateStore:
             rows = db.execute("""
                 SELECT 'style',data,NULL,NULL,NULL,NULL,NULL,NULL FROM (
                     SELECT data FROM styles WHERE chat=? AND owner IN (0,?) ORDER BY owner ASC LIMIT 1)
+                UNION ALL SELECT 'group_style',data,NULL,NULL,NULL,NULL,NULL,NULL
+                    FROM styles WHERE chat=? AND owner=?
+                UNION ALL SELECT 'group_fact',kind,body,NULL,NULL,NULL,NULL,NULL FROM (
+                    SELECT kind,body FROM memories WHERE chat=? AND owner=0 AND kind LIKE 'группа · %'
+                    AND expires>? ORDER BY created DESC LIMIT 40)
                 UNION ALL SELECT 'fact',id,kind,body,created,expires,NULL,NULL FROM (
-                    SELECT * FROM memories WHERE chat=? AND owner=? AND (expires=0 OR expires>?)
+                    SELECT * FROM memories WHERE chat=? AND owner=? AND owner>0 AND (expires=0 OR expires>?)
                     ORDER BY created DESC LIMIT 50)
                 UNION ALL SELECT 'meme',id,name,meaning,occasions,exclusions,popularity,last_used FROM (
                     SELECT * FROM lore WHERE chat=? ORDER BY popularity DESC,id DESC LIMIT 100)
@@ -244,13 +257,17 @@ class StateStore:
                     FROM deliveries d JOIN votes v USING(chat,message)
                     WHERE d.chat=? AND (d.chat<0 OR d.created>=?) AND d.action IN ('reply','gif','sticker')
                     GROUP BY d.chat,d.message HAVING sum(v.score)!=0 ORDER BY d.created DESC,d.message DESC LIMIT ?)
-            """, (chat, owner, chat, owner, now, chat, chat, now - 7 * DAY, chat,
+            """, (chat, owner, chat, GROUP_STYLE_OWNER, chat, now, chat, owner, now, chat, chat, now - 7 * DAY, chat,
                   chat, chat, now - 30 * DAY, FEEDBACK_LIMIT)).fetchall()
         result = Recall()
         batches = []
         for kind, *data in rows:
             if kind == "style":
                 result.style = Style(**json.loads(data[0]))
+            elif kind == "group_style":
+                result.group_style = json.loads(data[0])
+            elif kind == "group_fact":
+                result.group_facts.append((data[0].removeprefix("группа · "), data[1]))
             elif kind == "fact":
                 result.facts.append(Fact(*data[:5]))
             elif kind == "meme":

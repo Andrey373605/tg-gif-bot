@@ -83,6 +83,23 @@ class Recall:
     fingerprints: set[str] = field(default_factory=set)
     feedback: Feedback = field(default_factory=Feedback)
     learned: list[dict] = field(default_factory=list)
+    group_style: dict[str, str] = field(default_factory=dict)
+    group_facts: list[tuple[str, str]] = field(default_factory=list)
+
+    def shared_context(self, text):
+        keys = words(text)
+        ranked = []
+        for key, meaning in self.group_facts:
+            line = f"{key} — {meaning}"
+            score = 3 * int(key in text.casefold()) + len(keys & words(line))
+            if score and not self.style.blocked(line):
+                ranked.append((score, line))
+        return [line for _, line in sorted(ranked, key=lambda x: -x[0])[:3]]
+
+    def shared_style(self):
+        return {key: value for key, value in self.group_style.items()
+                if not self.style.blocked(value) and (key == "tone" or not getattr(self.style, key, None))
+                and (key != "humor" or self.style.tease)}
 
     def relevant(self, text):
         keys = words(text)
@@ -97,12 +114,19 @@ class Recall:
                 ranked.append((hits, fact.created, fact.render()))
         return [line for _, _, line in sorted(ranked, reverse=True)[:5]]
 
-    def vocabulary(self, text, now):
+    def vocabulary(self, text, now, *, explain=False):
         keys = words(text)
-        return {m.id: m.render() for m in self.memes
-                if (keys & words(m.name + " " + m.when + " " + m.meaning) or m.name.lower() in text.lower())
-                and (not m.last_used or now - m.last_used > DAY)
-                and not (keys & words(m.avoid)) and not self.style.blocked(m.render())}
+        ranked = []
+        for m in self.memes:
+            direct = m.name.casefold() in text.casefold()
+            overlap = len(keys & words(m.name + " " + m.when + " " + m.meaning))
+            if not direct and (explain or not overlap):
+                continue
+            if not explain and m.last_used and now - m.last_used <= DAY:
+                continue
+            if not (keys & words(m.avoid)) and not self.style.blocked(m.render()):
+                ranked.append((direct, overlap, m))
+        return {m.id: m.render() for _, _, m in sorted(ranked, key=lambda x: x[:2], reverse=True)[:3]}
 
 
 def allowed_candidate(plan, candidate):

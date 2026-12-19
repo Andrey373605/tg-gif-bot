@@ -58,6 +58,9 @@ class QueueStats(NamedTuple):
     last_batch: int | None
     last_notes: int | None
     archived: int
+    group_styles: int = 0
+    group_facts: int = 0
+    auto_lore: int = 0
 
 
 class MediaStats(NamedTuple):

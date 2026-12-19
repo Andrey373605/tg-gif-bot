@@ -126,6 +126,8 @@ class AnalyticsHandlers:
             humor, notes, _ = await asyncio.to_thread(self.reports.learning_counts)
             queue = await asyncio.to_thread(self.reports.queue_stats, BATCH_SIZE, MIN_AGE_SECONDS)
             lines += [f"Сейчас в памяти групп — {humor} местных шуток из разговоров участников",
+                      f"Автоматически найдено — стилей групп {queue.group_styles}, "
+                      f"общих наблюдений {queue.group_facts}, мемов {queue.auto_lore}",
                       f"Заметок из диалогов с ботом — {notes} · в очереди диалогов — {queue.total}",
                       f"С откликами в очереди — {queue.rated} · обработано и сохранено — {queue.archived}",
                       f"Максимум в одной группе — {queue.max_mature} · партия от {BATCH_SIZE} до {MAX_BATCH_SIZE}",

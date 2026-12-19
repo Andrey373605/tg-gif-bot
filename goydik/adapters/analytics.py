@@ -5,6 +5,7 @@ from hashlib import sha256
 from goydik.domain.analytics import Adaptations, MediaStats, ModelStats, Overview, QueueStats, Ranking, ReactionStats
 from goydik.domain.feedback import FEEDBACK_LIMIT, MIN_RATED, Signal
 from goydik.domain.memory import DAY
+from goydik.domain.group_learning import GROUP_STYLE_OWNER
 from goydik.domain.routing import Attempt, HORIZON, WINDOW
 
 ATTEMPTS = """
@@ -165,9 +166,12 @@ class AnalyticsStore:
                        (SELECT count(*) FROM learned_batches WHERE notes='[]'),
                        (SELECT created FROM learned_batches ORDER BY id DESC LIMIT 1),
                        (SELECT json_array_length(notes) FROM learned_batches ORDER BY id DESC LIMIT 1),
-                       (SELECT count(*) FROM learning_examples WHERE batch_id IS NOT NULL)
+                       (SELECT count(*) FROM learning_examples WHERE batch_id IS NOT NULL),
+                       (SELECT count(*) FROM styles WHERE owner=?),
+                       (SELECT count(*) FROM memories WHERE owner=0 AND kind GLOB 'группа · *' AND expires>?),
+                       (SELECT count(*) FROM lore WHERE auto_updated>0)
                 FROM pending
-            """, (now - min_age, size, now)).fetchone()
+            """, (now - min_age, size, now, GROUP_STYLE_OWNER, now)).fetchone()
         return QueueStats(*row)
 
     def adaptations(self):

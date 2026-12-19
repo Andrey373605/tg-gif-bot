@@ -100,6 +100,8 @@ class ReplyPlan:
     prefer_gif: bool = False
     feedback: Feedback = field(default_factory=Feedback)
     learned: list[str] = field(default_factory=list)
+    group_style: dict[str, str] = field(default_factory=dict)
+    group_facts: list[str] = field(default_factory=list)
 
 
 def similar(first, second):
