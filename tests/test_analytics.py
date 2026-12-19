@@ -16,7 +16,7 @@ from telegram.request import HTTPXRequest
 import bot
 from goydik.adapters.analytics import AnalyticsStore
 from goydik.adapters.database import JokeStore
-from goydik.adapters.gemini import Gemini, PRIMARY_MODEL
+from goydik.adapters.gemini import Gemini, PRIMARY_MODEL, PRIORITY_MODELS
 from goydik.adapters.state import StateStore
 from goydik.application.cache import MediaIndex
 from goydik.application.chat import ChatService, Question
@@ -78,23 +78,24 @@ class RoutingTests(WithDatabase):
 
         def respond(request):
             requests.append(request.url.path)
-            if PRIMARY_MODEL in request.url.path:
+            if any(name in request.url.path for name in PRIORITY_MODELS):
                 return httpx.Response(503, json={"error": {"message": "busy"}})
             part = {"text": json.dumps({"text": "да", "summary": "готово"})}
             return httpx.Response(200, json={"candidates": [{"content": {"parts": [part]}}]})
 
         model = Gemini("test", fallbacks="slow,fast", metrics=metrics, transport=httpx.MockTransport(respond))
-        self.assertEqual(model.model_order("reply"), [PRIMARY_MODEL, "fast", "slow"])
-        self.assertEqual(model.model_order("summary"), [PRIMARY_MODEL, "slow", "fast"])
+        self.assertEqual(model.model_order("reply"), [*PRIORITY_MODELS, "fast", "slow"])
+        self.assertEqual(model.model_order("summary"), [*PRIORITY_MODELS, "slow", "fast"])
         try:
             self.assertEqual((await model.ask("Иван", "привет")).text, "да")
             self.assertEqual(await model.summarize([]), "готово")
-            self.assertIn(PRIMARY_MODEL, requests[0])
-            self.assertIn("/fast:", requests[1])
-            self.assertIn("/slow:", requests[2])
+            self.assertIn("/gemini-helium:", requests[0])
+            self.assertIn("/gemini-4-hydrogen:", requests[1])
+            self.assertIn("/fast:", requests[2])
+            self.assertIn("/slow:", requests[3])
         finally:
             await model.close()
-        self.assertEqual(sum(r.attempts for r in self.stats.model_stats(1, "all")), 7)
+        self.assertEqual(sum(r.attempts for r in self.stats.model_stats(1, "all")), 8)
         primary, = [r for r in self.stats.model_stats(1, "reply") if r.model == PRIMARY_MODEL]
         self.assertEqual(primary.errors, 1)
         self.now += 8 * DAY
@@ -115,10 +116,10 @@ class RoutingTests(WithDatabase):
         finally:
             await model.close()
         rows = {r.model: r for r in self.stats.model_stats(7, "gif")}
-        self.assertEqual(rows["fast"].parallel, 1)
+        self.assertEqual(rows["gemini-4-hydrogen"].parallel, 1)
         self.assertEqual(rows[PRIMARY_MODEL].errors, 0)
         self.assertEqual(rows[PRIMARY_MODEL].cancelled, 1)
-        self.assertEqual([r.model for r in self.stats.recent_attempts()], ["fast"])
+        self.assertEqual([r.model for r in self.stats.recent_attempts()], ["gemini-4-hydrogen"])
 
     async def test_percentiles_exclude_failures_and_respect_period(self):
         self.stats.save_attempts([self.sample("a", i, ms=i * 100) for i in range(1, 21)] +

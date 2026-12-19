@@ -20,7 +20,8 @@ from goydik.domain.training import MAX_NOTES
 log = logging.getLogger(__name__)
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-PRIMARY_MODEL = "gemini-4-hydrogen"
+PRIMARY_MODEL = "gemini-helium"
+PRIORITY_MODELS = (PRIMARY_MODEL, "gemini-4-hydrogen")
 DEFAULT_FALLBACK = "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
 # Overloaded (503), internal error (500) or this model's free quota is over (429):
 # another model may still answer
@@ -71,7 +72,7 @@ class Gemini:
     def __init__(self, api_key, preferred="", fallbacks=DEFAULT_FALLBACK, *, transport=None, metrics=None,
                  learning_model="", extra_keys=()):
         self.metrics = metrics or ModelMetrics()
-        models = [PRIMARY_MODEL, preferred, *fallbacks.split(",")]
+        models = [*PRIORITY_MODELS, preferred, *fallbacks.split(",")]
         self.models = tuple(dict.fromkeys(m.strip() for m in models if m.strip()))
         self.learning_model = learning_model.strip()
         self.busy_until = {}
@@ -151,9 +152,6 @@ class Gemini:
             if self.learning_model:
                 return (self.learning_model,)
             return tuple(m for m in self.models if not m.endswith("-lite"))
-        if task == "gif":
-            # Leave more of the primary model's quota for dialogue and interpretation.
-            return tuple(sorted(self.models, key=lambda m: not m.endswith("-lite")))
         return self.models
 
     def model_order(self, task):
@@ -163,7 +161,7 @@ class Gemini:
         if task == "learning":
             order = [m for m in models if m not in busy]
         else:
-            order = self.metrics.order(models, task, busy)
+            order = self.metrics.order(models, task, busy, fixed_count=len(PRIORITY_MODELS))
         return [m for m in order if self.quota_until.get(m, 0) <= now]
 
     async def generate(self, body, parse, *, task="reply"):
@@ -250,8 +248,8 @@ class Gemini:
         """One model's parsed answer; TryNext if another model may still help, GoydikError if not."""
         url = API_URL.format(model=model)
         headers = {"x-goog-api-key": self._keys[slot]}
-        if model == PRIMARY_MODEL:
-            body["generationConfig"].pop("temperature", None)  # Hydrogen uses its own sampling settings
+        if model in PRIORITY_MODELS:
+            body["generationConfig"].pop("temperature", None)  # Helium and Hydrogen use their own sampling settings
         try:
             r = await self.client.post(url, json=body, headers=headers)
             if r.status_code == 400 and "thinking" in r.text.lower():

@@ -175,7 +175,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
 
         model = Gemini("test", transport=httpx.MockTransport(respond))
         self.addAsyncCleanup(model.close)
-        self.assertTrue(model.model_order("gif")[0].endswith("-lite"))
+        self.assertEqual(model.model_order("gif")[:2], ["gemini-helium", "gemini-4-hydrogen"])
         self.assertEqual(model.model_order("reply")[0], PRIMARY_MODEL)
         self.assertFalse(any(m.endswith("-lite") for m in model.model_order("learning")))
         with patch("goydik.adapters.gemini.HEDGE_AFTER", .001):

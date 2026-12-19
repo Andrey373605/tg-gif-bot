@@ -29,8 +29,8 @@ class ModelMetrics:
             except StorageError:
                 log.warning("Model history unavailable, starting with configured order")
 
-    def order(self, models, task, busy=()):
-        return self.router.order(models, task, self.clock(), busy)
+    def order(self, models, task, busy=(), *, fixed_count=1):
+        return self.router.order(models, task, self.clock(), busy, fixed_count=fixed_count)
 
     def observe(self, task, model, milliseconds, outcome, fallback, parallel, *, key_slot=None):
         sample = Attempt(uuid4().hex, int(self.clock()), task, model, milliseconds, outcome, fallback, parallel)

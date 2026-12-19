@@ -25,6 +25,21 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(model.close)
             self.assertEqual(model._keys, expected)
 
+    async def test_helium_then_hydrogen_before_configured_models(self):
+        model = model_from_env({
+            "GEMINI_API_KEY": "test-key",
+            "GEMINI_MODEL": "fast",
+            "GEMINI_FALLBACK_MODEL": "gemini-4-hydrogen,unused,gemini-helium,fast",
+        })
+        self.addAsyncCleanup(model.close)
+        for task in ("reply", "summary", "photo", "gif", "learning"):
+            model.metrics.observe(task, "gemini-4-hydrogen", 45000, "timeout", True, False)
+            for _ in range(8):
+                model.metrics.observe(task, "fast", 10, "ok", True, False)
+            order = model.model_order(task)
+            self.assertEqual(order[:2], ["gemini-helium", "gemini-4-hydrogen"])
+            self.assertCountEqual(order[2:], ["fast", "unused"])
+
     async def test_learning_retries_same_batch_and_keeps_working_key(self):
         calls = []
 
@@ -111,7 +126,7 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
             configs.append(json.loads(request.content)["generationConfig"])
             if len(configs) == 1:
                 return httpx.Response(400, text="thinking unsupported")
-            if len(configs) == 2:
+            if len(configs) in (2, 3):
                 return httpx.Response(200, text="invalid JSON")
             return response(summary="готово")
 
@@ -120,7 +135,9 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("temperature", configs[0])
         self.assertNotIn("thinkingConfig", configs[1])
         self.assertIn("thinkingConfig", configs[2])
-        self.assertEqual(configs[2]["temperature"], 0.2)
+        self.assertNotIn("temperature", configs[2])
+        self.assertIn("thinkingConfig", configs[3])
+        self.assertEqual(configs[3]["temperature"], 0.2)
 
     async def test_losing_request_finishes_cleanup_before_return(self):
         cleaned = asyncio.Event()
